@@ -122,7 +122,7 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
         let error_msg = format!("{} cannot be built from JSON", full_name);
         quote! { Err(::gpui::private::anyhow::anyhow!(#error_msg)) }
     } else if is_unit_struct {
-        quote! { Ok(Box::new(Self)) }
+        quote! { Ok(Box::new(Self {})) }
     } else {
         quote! { Ok(Box::new(::gpui::private::serde_json::from_value::<Self>(_value)?)) }
     };

@@ -19,6 +19,21 @@ fn test_action_macros() {
     #[serde(deny_unknown_fields)]
     struct AnotherAction;
 
+    #[derive(PartialEq, Clone, Action)]
+    #[action(namespace = test_only)]
+    struct BracedAction {}
+
+    #[derive(PartialEq, Clone, Action)]
+    #[action(namespace = test_only)]
+    struct TupleAction();
+
+    for action in [
+        BracedAction::build(serde_json::Value::Null),
+        TupleAction::build(serde_json::Value::Null),
+    ] {
+        assert!(action.is_ok());
+    }
+
     #[derive(PartialEq, Clone, gpui::private::serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct RegisterableAction {}
