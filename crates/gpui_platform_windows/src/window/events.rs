@@ -980,6 +980,12 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
+        // Calls made while the adapter is in use can pump messages, and the text
+        // services framework asks for the focused object while a window activates.
+        // Let `DefWindowProcW` answer those requests instead of borrowing again.
+        if self.state.a11y.is_busy() {
+            return None;
+        }
         let result = self.state.a11y.with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),

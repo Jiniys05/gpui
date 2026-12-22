@@ -1667,6 +1667,10 @@ struct A11yState {
 }
 
 impl A11yState {
+    fn is_busy(&self) -> bool {
+        self.adapter.try_borrow_mut().is_err()
+    }
+
     fn with_adapter<T>(&self, f: impl FnOnce(&mut A11yAdapter) -> Option<T>) -> Option<T> {
         let result = self.adapter.borrow_mut().as_mut().and_then(f);
         self.flush_pending_focus();
@@ -2633,6 +2637,49 @@ mod tests {
                 let needs_vsync =
                     vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
                 anyhow::ensure!(!needs_vsync);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn an_accessibility_request_during_another_one_is_declined() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Accessibility::UiaRootObjectId,
+                WindowsAndMessaging::{SendMessageW, WM_GETOBJECT},
+            },
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let request_root = || {
+                    // SAFETY: The HWND belongs to this UI thread and the message carries only values.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_GETOBJECT,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(UiaRootObjectId as isize)),
+                        )
+                    }
+                };
+                let in_use = inner.hold_accessibility_adapter();
+                let nested = request_root();
+                drop(in_use);
+                anyhow::ensure!(nested.0 == 0, "a busy adapter answered with {nested:?}");
+                anyhow::ensure!(
+                    request_root().0 != 0,
+                    "the adapter didn't answer once it was free"
+                );
                 Ok(())
             },
         )?
