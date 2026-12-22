@@ -3309,7 +3309,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn atlas_tiles_render_unchanged_through_eviction_and_reset() -> anyhow::Result<()> {
         use gpui::{AtlasKey, AtlasTile, ImageId, PlatformAtlas as _, RenderImageParams};
@@ -3323,6 +3323,9 @@ mod tests {
 
         // Every pixel depends on the image and its position, and edges are not flat.
         fn pixels(image: usize, size: Size<DevicePixels>) -> Vec<u8> {
+            if size == device_size(1, 1) {
+                return vec![255, 255, 255, image as u8];
+            }
             let mut bytes = Vec::new();
             for y in 0..size.height.0 as usize {
                 for x in 0..size.width.0 as usize {
@@ -3352,7 +3355,15 @@ mod tests {
             tiles: &[(usize, AtlasTile)],
         ) -> anyhow::Result<()> {
             for &(image, tile) in tiles {
-                let size = tile.bounds.size;
+                let (size, expected) = if tile.bounds.size == device_size(1, 1) {
+                    let alpha = image as u8;
+                    (
+                        device_size(32, 32),
+                        [alpha, alpha, alpha, 255].repeat(32 * 32),
+                    )
+                } else {
+                    (tile.bounds.size, pixels(image, tile.bounds.size))
+                };
                 let bounds = Bounds {
                     origin: Point::default(),
                     size: Size {
@@ -3374,7 +3385,7 @@ mod tests {
                 scene.finish();
                 let rendered = renderer.render_scene_to_image(&scene, size)?;
                 anyhow::ensure!(
-                    rendered.as_bytes() == pixels(image, size),
+                    rendered.as_bytes() == expected,
                     "image {image} rendered different pixels"
                 );
             }
@@ -3399,6 +3410,9 @@ mod tests {
         tiles.retain(|(image, _)| image % 3 != 0);
         for image in 40..100 {
             tiles.push((image, insert(&renderer, image, sizes[image % sizes.len()])?));
+        }
+        for image in [128, 224] {
+            tiles.push((image, insert(&renderer, image, device_size(1, 1))?));
         }
         check(&mut renderer, &tiles)?;
 
