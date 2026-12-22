@@ -26,7 +26,7 @@ use windows::UI::Notifications::{
     ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier,
 };
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
-use windows::core::{IInspectable, Interface as _, h};
+use windows::core::{HSTRING, IInspectable, Interface as _, h};
 
 use crate::util::ComApartment;
 
@@ -277,7 +277,7 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
     visual.AppendChild(&binding)?;
     for text in [&notification.title, &notification.body] {
         let element = document.CreateElement(h!("text"))?;
-        element.SetInnerText(&text.as_ref().into())?;
+        element.SetInnerText(&xml_text(text))?;
         binding.AppendChild(&element)?;
     }
 
@@ -286,7 +286,7 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
         toast.AppendChild(&actions)?;
         for action in &notification.actions {
             let action_element = document.CreateElement(h!("action"))?;
-            action_element.SetAttribute(h!("content"), &action.label.as_ref().into())?;
+            action_element.SetAttribute(h!("content"), &xml_text(&action.label))?;
             action_element.SetAttribute(h!("arguments"), &action.id.as_ref().into())?;
             actions.AppendChild(&action_element)?;
         }
@@ -298,6 +298,21 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
     Ok(document)
 }
 
+/// Drops the characters that XML 1.0 can't represent, even escaped, such as an
+/// escape character from terminal output. Windows shows no toast at all for a
+/// document with one of them.
+fn xml_text(text: &str) -> HSTRING {
+    text.chars()
+        .filter(|character| {
+            !matches!(
+                character,
+                '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
+            )
+        })
+        .collect::<String>()
+        .into()
+}
+
 /// Registers the app's AUMID so toasts display correctly for an unpackaged app without a Start Menu shortcut.
 fn register_app_user_model_id(app_identifier: &str, app_name: &str) {
     let result = windows_registry::CURRENT_USER
@@ -305,5 +320,72 @@ fn register_app_user_model_id(app_identifier: &str, app_name: &str) {
         .and_then(|key| key.set_string("DisplayName", app_name));
     if let Err(error) = result {
         log::warn!("failed to register AppUserModelID; notifications may not display: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::SystemNotificationAction;
+    use windows::Data::Xml::Dom::XmlElement;
+
+    fn notification(title: &str, body: &str, label: &str) -> SystemNotification {
+        SystemNotification {
+            tag: "tag".into(),
+            title: title.to_owned().into(),
+            body: body.to_owned().into(),
+            actions: vec![SystemNotificationAction {
+                id: "open".into(),
+                label: label.to_owned().into(),
+            }],
+        }
+    }
+
+    fn reparse(document: &XmlDocument) -> XmlDocument {
+        let reparsed = XmlDocument::new().unwrap();
+        reparsed.LoadXml(&document.GetXml().unwrap()).unwrap();
+        reparsed
+    }
+
+    fn texts(document: &XmlDocument) -> Vec<String> {
+        let elements = document.GetElementsByTagName(h!("text")).unwrap();
+        (0..elements.Length().unwrap())
+            .map(|index| {
+                let element = elements.Item(index).unwrap();
+                element.InnerText().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    fn action_label(document: &XmlDocument) -> String {
+        let actions = document.GetElementsByTagName(h!("action")).unwrap();
+        let action: XmlElement = actions.Item(0).unwrap().cast().unwrap();
+        action.GetAttribute(h!("content")).unwrap().to_string()
+    }
+
+    #[test]
+    fn toast_drops_characters_xml_cannot_hold() {
+        let forbidden = (0u8..0x20)
+            .map(char::from)
+            .filter(|character| !matches!(character, '\t' | '\n' | '\r'))
+            .chain(['\u{fffe}', '\u{ffff}']);
+        for character in forbidden {
+            let text = format!("a{character}b");
+            let document = toast_document(&notification(&text, &text, &text))
+                .unwrap_or_else(|error| panic!("{character:?}: {error}"));
+            let document = reparse(&document);
+            assert_eq!(texts(&document), ["ab", "ab"], "{character:?}");
+            assert_eq!(action_label(&document), "ab", "{character:?}");
+        }
+    }
+
+    #[test]
+    fn toast_keeps_other_characters() {
+        let title = "Tom & <Jerry> \u{1f600}";
+        let body = "first\nsecond\tthird \u{7f}\u{fffd}";
+        let document = toast_document(&notification(title, body, title)).unwrap();
+        let document = reparse(&document);
+        assert_eq!(texts(&document), [title, body]);
+        assert_eq!(action_label(&document), title);
     }
 }
