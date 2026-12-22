@@ -3426,6 +3426,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn owner_stays_disabled_until_its_last_modal_dialog_closes() -> anyhow::Result<()> {
+        use super::{DestroyWindow, IsWindowEnabled, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use gpui::{WindowBounds, WindowKind};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, owner, _| {
+                let registry = platform
+                    .window_for_test(owner)
+                    .unwrap()
+                    .resources
+                    .registry
+                    .clone();
+                for close_first_opened in [true, false] {
+                    // SAFETY: The owner belongs to this thread on a private desktop.
+                    unsafe {
+                        let _ = ShowWindow(owner, SW_SHOWNA);
+                        let _ = SetActiveWindow(owner);
+                    }
+                    // Showing a dialog without activating it leaves the owner
+                    // active, so both dialogs get the same owner.
+                    let first = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                    let second = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                    let (closed, open) = if close_first_opened {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    let target = || {
+                        registry
+                            .activation_target(registry.get(owner))
+                            .map(|window| window.hwnd)
+                    };
+                    // SAFETY: Destroy each test HWND once, on its owning thread.
+                    unsafe {
+                        anyhow::ensure!(!IsWindowEnabled(owner).as_bool());
+                        DestroyWindow(closed)?;
+                        anyhow::ensure!(
+                            !IsWindowEnabled(owner).as_bool(),
+                            "the owner accepts input behind an open modal dialog"
+                        );
+                        anyhow::ensure!(target() == Some(open));
+                        DestroyWindow(open)?;
+                        anyhow::ensure!(IsWindowEnabled(owner).as_bool());
+                        anyhow::ensure!(target() == Some(owner));
+                    }
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn app_activation_prefers_the_active_window_or_its_modal_dialog() -> anyhow::Result<()> {
         use super::{IsWindowEnabled, SW_HIDE, SW_SHOWNA, SetActiveWindow, ShowWindow};
         use gpui::{Platform, WindowBounds, WindowKind};
