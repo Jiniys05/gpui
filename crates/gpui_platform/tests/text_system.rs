@@ -2152,6 +2152,55 @@ fn fallback_fonts_shape_characters_only_a_heavier_face_covers() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn each_run_of_a_line_uses_the_fallbacks_of_its_own_font() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(VARIABLE_FONT),
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+    let font_falling_back_to = |family: &str| {
+        text_system.font_id(&Font {
+            weight: FontWeight::BOLD,
+            fallbacks: Some(FontFallbacks::from_fonts(vec![family.into()])),
+            ..font("GpuiTestVariable")
+        })
+    };
+    let without_fallbacks = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..font("GpuiTestVariable")
+    })?;
+    let to_lilex = font_falling_back_to("Lilex")?;
+    let to_test_fallback = font_falling_back_to("GpuiTestFallback")?;
+    let glyph_for_x = |font_id| {
+        let layout = text_system.layout_line("x", px(16.), &[FontRun { font_id, len: 1 }]);
+        shaped_glyph_at(&*text_system, &layout, 0)
+    };
+    assert_ne!(glyph_for_x(to_lilex), glyph_for_x(to_test_fallback));
+
+    for fonts in [
+        [without_fallbacks, to_lilex, to_test_fallback],
+        [to_test_fallback, without_fallbacks, to_lilex],
+        [to_lilex, to_test_fallback, without_fallbacks],
+    ] {
+        let layout = text_system.layout_line(
+            "xxx",
+            px(16.),
+            &fonts.map(|font_id| FontRun { font_id, len: 1 }),
+        );
+        for (index, font_id) in fonts.into_iter().enumerate() {
+            assert_eq!(
+                shaped_glyph_at(&*text_system, &layout, index),
+                glyph_for_x(font_id),
+                "run {index} of {fonts:?} falls back as it does on a line of its own"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A font that lacks the requested weight falls back to the face of that weight.
 ///
 /// CoreText picks fallback faces for the weight of the face that was matched instead, so this
