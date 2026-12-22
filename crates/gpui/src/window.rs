@@ -5886,6 +5886,9 @@ impl Window {
         let mask_size = bounds
             .size
             .map(|pixels| DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32));
+        if mask_size.is_zero() {
+            return Ok(());
+        }
         let key = RenderSvgParams {
             path: content.atlas_path(&path),
             size: mask_size,
