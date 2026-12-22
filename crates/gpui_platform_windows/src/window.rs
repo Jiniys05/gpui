@@ -982,12 +982,6 @@ impl WindowResources {
             ),
         };
         let modal_owner = owner.filter(|_| params.kind == WindowKind::Dialog);
-        if let Some(hwnd) = modal_owner {
-            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
-            unsafe {
-                let _ = EnableWindow(hwnd, false);
-            }
-        }
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -1028,6 +1022,13 @@ impl WindowResources {
         let this = this.unwrap();
 
         register_drag_drop(&this)?;
+        // Only WM_DESTROY enables the owner again, so wait until creation can't fail.
+        if let Some(owner) = modal_owner {
+            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
+            unsafe {
+                let _ = EnableWindow(owner, false);
+            }
+        }
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
         let is_popup = params.kind == WindowKind::PopUp;
@@ -3480,6 +3481,64 @@ pub(crate) mod tests {
                         anyhow::ensure!(IsWindowEnabled(owner).as_bool());
                         anyhow::ensure!(target() == Some(owner));
                     }
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn owner_stays_enabled_when_a_modal_dialog_fails_to_open() -> anyhow::Result<()> {
+        use super::{IsWindowEnabled, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use crate::graphics::WindowGraphics;
+        use gpui::{WindowBounds, WindowKind, WindowParams};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, owner, bounds| {
+                let window = platform.window_for_test(owner).unwrap();
+                // SAFETY: The owner belongs to this thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(owner, SW_SHOWNA);
+                    let _ = SetActiveWindow(owner);
+                }
+                let params = WindowParams {
+                    window_bounds: WindowBounds::Windowed(bounds),
+                    titlebar: None,
+                    kind: WindowKind::Dialog,
+                    is_movable: true,
+                    app_owns_titlebar_drag: false,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: false,
+                    show: false,
+                    icon: None,
+                    display_id: None,
+                    app_id: None,
+                    window_min_size: None,
+                };
+                let open = |graphics| {
+                    window
+                        .resources
+                        .create_window(window.handle, &params, graphics)
+                };
+                // SAFETY: These calls only query and destroy windows of this thread.
+                unsafe {
+                    anyhow::ensure!(open(WindowGraphics::Unavailable).is_err());
+                    anyhow::ensure!(
+                        IsWindowEnabled(owner).as_bool(),
+                        "the owner stays blocked by a dialog that never opened"
+                    );
+                    let dialog = open(WindowGraphics::Unrendered)?;
+                    anyhow::ensure!(dialog.modal_owner == Some(owner));
+                    anyhow::ensure!(!IsWindowEnabled(owner).as_bool());
+                    super::DestroyWindow(dialog.hwnd)?;
+                    anyhow::ensure!(IsWindowEnabled(owner).as_bool());
                 }
                 Ok(())
             },

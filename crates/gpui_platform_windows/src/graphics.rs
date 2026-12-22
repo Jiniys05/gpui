@@ -37,6 +37,9 @@ pub(crate) enum WindowGraphics {
     D3D11(GraphicsSession),
     #[cfg(test)]
     Unrendered,
+    /// Fails to create a renderer, as a lost GPU device does.
+    #[cfg(test)]
+    Unavailable,
 }
 
 impl WindowGraphics {
@@ -44,7 +47,7 @@ impl WindowGraphics {
         match *self {
             Self::D3D11(ref session) => session.uses_direct_composition(),
             #[cfg(test)]
-            Self::Unrendered => false,
+            Self::Unrendered | Self::Unavailable => false,
         }
     }
 
@@ -61,6 +64,8 @@ impl WindowGraphics {
             Self::D3D11(ref session) => match *session {},
             #[cfg(test)]
             Self::Unrendered => Ok(GraphicsRenderer::Unrendered),
+            #[cfg(test)]
+            Self::Unavailable => anyhow::bail!("graphics are unavailable"),
         }
     }
 }
