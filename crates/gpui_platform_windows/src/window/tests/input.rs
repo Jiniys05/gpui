@@ -1,19 +1,36 @@
-use super::{inspect_window_on, with_custom_title_bar};
-use crate::WindowsPlatform;
+use super::{
+    super::WindowsDragDropHandler, drop_files_global, inspect_window_on, with_custom_title_bar,
+};
+use crate::{WindowsPlatform, window::WindowsWindowInner};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
-    App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
-    PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
+    Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection,
+    Window, WindowBounds, point, px,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
-use windows::Win32::{
-    Foundation::{LPARAM, POINT, WPARAM},
-    Graphics::Gdi::ClientToScreen,
-    UI::{
-        Input::KeyboardAndMouse::{GetCapture, VK_F8},
-        WindowsAndMessaging::*,
+use std::{cell::RefCell, mem::ManuallyDrop, ops::Range, path::PathBuf, rc::Rc};
+use windows::{
+    Win32::{
+        Foundation::{HGLOBAL, LPARAM, POINT, POINTL, WPARAM},
+        Graphics::Gdi::ClientToScreen,
+        System::{
+            Com::{
+                DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+            },
+            Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc},
+            Ole::{
+                CF_HDROP, CF_UNICODETEXT, CLIPBOARD_FORMAT, DROPEFFECT, DROPEFFECT_COPY,
+                DROPEFFECT_NONE, IDropTarget,
+            },
+            SystemServices::MK_LBUTTON,
+        },
+        UI::{
+            Input::KeyboardAndMouse::{GetCapture, VK_F8},
+            Shell::SHCreateDataObject,
+            WindowsAndMessaging::*,
+        },
     },
+    core::Owned,
 };
 
 #[test]
@@ -224,4 +241,124 @@ impl InputHandler for Commit {
     ) -> Option<usize> {
         None
     }
+}
+
+/// Drags `global` over the window, then drops it there or leaves, depending on `drop`.
+/// Returns the effect that each step answered and the input events that the window got.
+fn drag_over_window(
+    inner: &Rc<WindowsWindowInner>,
+    format: CLIPBOARD_FORMAT,
+    global: Owned<HGLOBAL>,
+    drop: bool,
+) -> windows::core::Result<(Vec<DROPEFFECT>, Vec<PlatformInput>)> {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let previous = inner.state.callbacks.input.replace(Some(Box::new({
+        let events = events.clone();
+        move |event| {
+            events.borrow_mut().push(event);
+            DispatchEventResult {
+                propagate: false,
+                default_prevented: false,
+            }
+        }
+    })));
+    let target: IDropTarget = WindowsDragDropHandler::new(inner.clone()).into();
+    let position = POINTL { x: 64, y: 80 };
+    let mut effects = Vec::new();
+    // SAFETY: `format` and `medium` describe `global`, a valid moveable global. A successful
+    // `SetData` takes ownership of it. The effect outlives each synchronous call.
+    unsafe {
+        let data: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+        let format = FORMATETC {
+            cfFormat: format.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as _,
+        };
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as _,
+            u: STGMEDIUM_0 { hGlobal: *global },
+            pUnkForRelease: ManuallyDrop::new(None),
+        };
+        data.SetData(&format, &medium, true)?;
+        std::mem::forget(global);
+
+        let mut effect = DROPEFFECT_COPY;
+        target.DragEnter(&data, MK_LBUTTON, position, &mut effect)?;
+        effects.push(effect);
+        effect = DROPEFFECT_COPY;
+        target.DragOver(MK_LBUTTON, position, &mut effect)?;
+        effects.push(effect);
+        if drop {
+            effect = DROPEFFECT_COPY;
+            target.Drop(&data, MK_LBUTTON, position, &mut effect)?;
+            effects.push(effect);
+        } else {
+            target.DragLeave()?;
+        }
+    }
+    inner.state.callbacks.input.set(previous);
+    Ok((effects, events.take()))
+}
+
+#[test]
+fn drags_without_files_are_refused() -> anyhow::Result<()> {
+    let (dropped, left) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let drag_text = |drop| {
+            // SAFETY: The zeroed allocation holds an empty null-terminated UTF-16 string.
+            let text = unsafe { Owned::new(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 2)?) };
+            drag_over_window(&inner, CF_UNICODETEXT, text, drop)
+        };
+        (drag_text(true), drag_text(false))
+    })?;
+    let (effects, events) = dropped?;
+    assert_eq!(effects, [DROPEFFECT_NONE; 3]);
+    assert!(events.is_empty(), "{events:?}");
+    let (effects, events) = left?;
+    assert_eq!(effects, [DROPEFFECT_NONE; 2]);
+    assert!(events.is_empty(), "{events:?}");
+    Ok(())
+}
+
+#[test]
+fn drags_with_files_are_accepted() -> anyhow::Result<()> {
+    let path = PathBuf::from(r"C:\Temp\file.txt");
+    let dragged = path.clone();
+    let (dropped, left) = with_custom_title_bar(move |_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let drag_file = |drop| {
+            let files = drop_files_global(&FileDragPaths::new([(dragged.clone(), false)])).unwrap();
+            drag_over_window(&inner, CF_HDROP, files, drop)
+        };
+        (drag_file(true), drag_file(false))
+    })?;
+    let (effects, events) = dropped?;
+    assert_eq!(effects, [DROPEFFECT_COPY; 3]);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PlatformInput::FileDrop(FileDropEvent::Entered { paths, .. }),
+                PlatformInput::FileDrop(FileDropEvent::Pending { .. }),
+                PlatformInput::FileDrop(FileDropEvent::Submit { .. }),
+            ] if paths.paths() == [path]
+        ),
+        "{events:?}"
+    );
+    let (effects, events) = left?;
+    assert_eq!(effects, [DROPEFFECT_COPY; 2]);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PlatformInput::FileDrop(FileDropEvent::Entered { .. }),
+                PlatformInput::FileDrop(FileDropEvent::Pending { .. }),
+                PlatformInput::FileDrop(FileDropEvent::Exited),
+            ]
+        ),
+        "{events:?}"
+    );
+    Ok(())
 }
