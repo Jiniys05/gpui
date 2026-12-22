@@ -10,6 +10,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 use windows::Win32::{
     Foundation::{LPARAM, POINT, WPARAM},
     Graphics::Gdi::ClientToScreen,
+    System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MK_XBUTTON1},
     UI::{
         Input::KeyboardAndMouse::{GetCapture, VK_F8},
         WindowsAndMessaging::*,
@@ -50,6 +51,63 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
         matches!(down, Some(PlatformInput::KeyDown(event)) if event.keystroke.key == "f8" && !event.is_held)
     );
     assert!(matches!(up, Some(PlatformInput::KeyUp(event)) if event.keystroke.key == "f8"));
+    Ok(())
+}
+
+#[test]
+fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
+    let back = (XBUTTON1 as usize) << 16;
+    let (left, right, x1) = (
+        MK_LBUTTON.0 as usize,
+        MK_RBUTTON.0 as usize,
+        MK_XBUTTON1.0 as usize,
+    );
+    // Each step is a message, its `wParam`, and whether the window owns the capture afterwards.
+    // The flags in `wParam` name the buttons that are down after the message.
+    let sequences = [
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_RBUTTONDOWN, left | right, true),
+            (WM_RBUTTONUP, left, true),
+            (WM_LBUTTONUP, 0, false),
+        ],
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_RBUTTONDOWN, left | right, true),
+            (WM_LBUTTONUP, right, true),
+            (WM_RBUTTONUP, 0, false),
+        ],
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_XBUTTONDOWN, back | left | x1, true),
+            (WM_XBUTTONUP, back | left, true),
+            (WM_LBUTTONUP, 0, false),
+        ],
+        // Shift and control are reported in the same flags, but they aren't buttons.
+        vec![
+            (WM_LBUTTONDOWN, left, true),
+            (WM_LBUTTONUP, (MK_SHIFT | MK_CONTROL).0 as usize, false),
+        ],
+    ];
+    for steps in sequences {
+        let (expected, captured): (Vec<_>, Vec<_>) =
+            with_custom_title_bar(move |_, hwnd, _, _| {
+                steps
+                    .into_iter()
+                    .map(|(message, flags, expected)| {
+                        let position = LPARAM(64 | (80 << 16));
+                        // SAFETY: The HWND belongs to this UI thread. The messages contain only
+                        // packed integer coordinates and button flags.
+                        let captured = unsafe {
+                            SendMessageW(hwnd, message, Some(WPARAM(flags)), Some(position));
+                            GetCapture() == hwnd
+                        };
+                        ((message, expected), (message, captured))
+                    })
+                    .unzip()
+            })?;
+        assert_eq!(captured, expected);
+    }
     Ok(())
 }
 
