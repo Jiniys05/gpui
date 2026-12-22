@@ -131,7 +131,7 @@ impl DirectWriteTextSystem {
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
         unsafe { GetUserDefaultLocaleName(&mut locale) };
         let locale = HSTRING::from_wide(&locale);
-        let text_renderer = TextRendererWrapper::new(locale.clone());
+        let text_renderer = TextRendererWrapper::new();
 
         let system_subpixel_rendering = get_system_subpixel_rendering();
         let system_ui_font_name = get_system_ui_font_name();
@@ -416,6 +416,46 @@ impl DirectWriteState {
         ))
     }
 
+    /// Caches the face that DirectWrite drew a glyph run with. The glyph ids of the run are only
+    /// valid for that face, and another face can have the same family, weight and style: the
+    /// regular file emboldened by DirectWrite has the attributes of the bold file.
+    fn cache_served_font_face(
+        &mut self,
+        components: &DirectWriteComponents,
+        font_face: &IDWriteFontFace3,
+        font_face_key: usize,
+    ) -> Option<FontId> {
+        // SAFETY: `font_face` is a live COM object.
+        let names = unsafe { font_face.GetFamilyNames() }.log_err()?;
+        let font_family_h = HSTRING::from(get_name(names, &components.locale).log_err()?);
+        let features = Self::generate_font_features(&components.factory, &FontFeatures::default())
+            .log_err()?;
+        // SAFETY: The collection and `font_face` are live COM objects.
+        let is_custom = unsafe {
+            self.custom_font_collection
+                .GetFontFromFontFace(font_face)
+                .is_ok()
+        };
+        let font_collection = if is_custom {
+            self.custom_font_collection.clone()
+        } else {
+            self.system_font_collection.clone()
+        };
+        Some(self.cache_font_info(
+            FontInfo {
+                font_family_h,
+                face_info: font_face_info(font_face),
+                font_face: font_face.clone(),
+                features,
+                fallbacks: None,
+                font_collection,
+            },
+            font_face_key,
+        ))
+    }
+
+    /// Entries of `font_info_cache` are keyed by the address of a face, so `info` has to own the
+    /// face with that address. DirectWrite would otherwise reuse the address for another face.
     fn cache_font_info(&mut self, info: FontInfo, font_face_key: usize) -> FontId {
         let font_id = FontId(self.fonts.len());
         self.fonts.push(info);
@@ -1495,22 +1535,13 @@ fn apply_alpha_correction(alpha: f32, brightness: f32, gamma_ratios: [f32; 4]) -
 struct TextRendererWrapper(IDWriteTextRenderer);
 
 impl TextRendererWrapper {
-    fn new(locale_str: HSTRING) -> Self {
-        let inner = TextRenderer::new(locale_str);
-        TextRendererWrapper(inner.into())
+    fn new() -> Self {
+        TextRendererWrapper(TextRenderer.into())
     }
 }
 
 #[implement(IDWriteTextRenderer)]
-struct TextRenderer {
-    locale: HSTRING,
-}
-
-impl TextRenderer {
-    fn new(locale: HSTRING) -> Self {
-        TextRenderer { locale }
-    }
-}
+struct TextRenderer;
 
 struct RendererContext<'t, 'a, 'b> {
     text_system: &'t mut DirectWriteState,
@@ -1642,27 +1673,15 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             .font_info_cache
             .get(&font_face_key)
             .copied()
-            // in some circumstances, we might be getting served a FontFace that we did not create ourselves
-            // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
-            .map_or_else(
-                || {
-                    let font = font_face_to_font(font_face, &self.locale)
-                        .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
-                        None => context
-                            .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
-                    context
-                        .text_system
-                        .font_info_cache
-                        .insert(font_face_key, font_id);
-                    windows::core::Result::Ok(font_id)
-                },
-                Ok,
-            )?;
+            // DirectWrite can serve a face that we did not create, usually from font fallback.
+            .or_else(|| {
+                context.text_system.cache_served_font_face(
+                    context.components,
+                    font_face,
+                    font_face_key,
+                )
+            })
+            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
 
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
@@ -1925,21 +1944,8 @@ fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
     }
 }
 
-fn font_style_from_dwrite(value: DWRITE_FONT_STYLE) -> FontStyle {
-    match value {
-        DWRITE_FONT_STYLE_NORMAL => FontStyle::Normal,
-        DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic,
-        DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique,
-        _ => unreachable!(),
-    }
-}
-
 fn font_weight_to_dwrite(weight: FontWeight) -> DWRITE_FONT_WEIGHT {
     DWRITE_FONT_WEIGHT(weight.0 as i32)
-}
-
-fn font_weight_from_dwrite(value: DWRITE_FONT_WEIGHT) -> FontWeight {
-    FontWeight(value.0 as f32)
 }
 
 fn get_font_names_from_collection(
@@ -2049,20 +2055,6 @@ fn get_typographic_names_from_collection(
                 Some(String::from_utf16_lossy(&name[..length]))
             }
         })
-    })
-}
-
-fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
-    let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
-    let family_name = get_name(localized_family_name, locale).log_err()?;
-    let weight = unsafe { font_face.GetWeight() };
-    let style = unsafe { font_face.GetStyle() };
-    Some(Font {
-        family: family_name.into(),
-        features: FontFeatures::default(),
-        weight: font_weight_from_dwrite(weight),
-        style: font_style_from_dwrite(style),
-        fallbacks: None,
     })
 }
 
@@ -2410,8 +2402,11 @@ mod tests {
         Font, FontFallbacks, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams,
         px,
     };
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+    use windows::{
+        Win32::Graphics::DirectWrite::{
+            DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+        },
+        core::{IUnknown, Interface},
     };
 
     #[test]
@@ -2433,6 +2428,47 @@ mod tests {
             assert_eq!(cursor.take_until(text.len()).text.as_ref(), "abc");
             assert_eq!(line.x_for_index(2), px(0.));
             assert_eq!(line.closest_index_for_x(px(1.)), text.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_glyphs_belong_to_the_face_that_directwrite_served() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        // The bold file of this family has no Cyrillic, so DirectWrite emboldens the regular file.
+        // That face has the same attributes as the bold file but other glyph ids.
+        let font_id = system.font_id(&Font {
+            family: "Microsoft JhengHei".into(),
+            weight: FontWeight::BOLD,
+            ..Default::default()
+        })?;
+        let text = "Привет";
+        let layout = system.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        let mut compared = 0;
+        for run in &layout.runs {
+            for glyph in &run.glyphs {
+                let character = text[glyph.index..].chars().next().context("glyph index")?;
+                assert_eq!(
+                    system.glyph_for_char(run.font_id, character),
+                    Some(glyph.id),
+                    "{character}"
+                );
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, text.chars().count());
+
+        let state = system.state.read();
+        for (&key, font_id) in &state.font_info_cache {
+            let face = state.fonts[font_id.0].font_face.cast::<IUnknown>()?;
+            assert_eq!(face.as_raw().addr(), key);
         }
         Ok(())
     }
