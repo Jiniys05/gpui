@@ -278,8 +278,7 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
         folder_dialog.SetOptions(dialog_options)?;
 
         if let Some(prompt) = options.prompt {
-            let prompt: &str = &prompt;
-            folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
+            folder_dialog.SetOkButtonLabel(&button_label(&prompt))?;
         }
 
         if let Err(error) = folder_dialog.Show(Some(window)) {
@@ -378,6 +377,12 @@ fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
     }
 }
 
+/// Native buttons take `&` as the mark of a keyboard mnemonic and show `&&` as a
+/// single ampersand.
+fn button_label(label: &str) -> HSTRING {
+    HSTRING::from(label.replace('&', "&&"))
+}
+
 fn task_dialog(
     owner: HWND,
     level: PromptLevel,
@@ -395,7 +400,7 @@ fn task_dialog(
     let mut labels = Vec::with_capacity(answers.len());
     let mut buttons = Vec::with_capacity(answers.len());
     for (index, answer) in answers.iter().enumerate() {
-        let label = HSTRING::from(answer.label().as_ref());
+        let label = button_label(answer.label());
         let id = match answer {
             PromptButton::Ok(_) => IDOK.0,
             PromptButton::Cancel(_) => IDCANCEL.0,
@@ -558,5 +563,86 @@ mod tests {
         assert!(!cancellation.is_requested());
         cancellation.requested.store(true, Ordering::Release);
         assert!(cancellation.is_requested());
+    }
+
+    #[test]
+    fn prompt_buttons_show_ampersands() -> Result<()> {
+        use windows::{
+            Win32::{
+                System::Variant::VARIANT,
+                UI::Accessibility::{AccessibleObjectFromWindow, IAccessible},
+            },
+            core::Interface as _,
+        };
+
+        thread_local! {
+            static SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// Reads the label the way it is shown, with mnemonic marks resolved.
+        unsafe extern "system" fn read_button(hwnd: HWND, _: LPARAM) -> BOOL {
+            let mut class_name = [0u16; 32];
+            // SAFETY: The enumerated child window is live and the buffer is writable.
+            let length = unsafe { GetClassNameW(hwnd, &mut class_name) } as usize;
+            if String::from_utf16_lossy(&class_name[..length]) == "Button" {
+                let mut object = std::ptr::null_mut();
+                // SAFETY: On success `object` holds an owned reference of the requested interface.
+                let name = unsafe {
+                    AccessibleObjectFromWindow(
+                        hwnd,
+                        OBJID_CLIENT.0 as u32,
+                        &IAccessible::IID,
+                        &mut object,
+                    )
+                    .and_then(|()| {
+                        IAccessible::from_raw(object)
+                            .get_accName(&VARIANT::from(CHILDID_SELF as i32))
+                    })
+                };
+                SHOWN.with_borrow_mut(|shown| {
+                    shown.push(name.map_or_else(|error| error.to_string(), |name| name.to_string()))
+                });
+            }
+            TRUE
+        }
+
+        unsafe extern "system" fn read_buttons(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: The enumerated window belongs to this thread.
+            unsafe {
+                let _ = EnumChildWindows(Some(hwnd), Some(read_button), lparam);
+                close_dialog(hwnd, lparam)
+            }
+        }
+
+        unsafe extern "system" fn read_dialog(_: HWND, _: u32, _: usize, _: u32) {
+            if SHOWN.with_borrow(Vec::is_empty) {
+                // SAFETY: The callback only visits windows of the calling thread.
+                let _ = unsafe {
+                    EnumThreadWindows(GetCurrentThreadId(), Some(read_buttons), LPARAM(0))
+                };
+            }
+        }
+
+        let _desktop = crate::window::tests::private_desktop()?;
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        // SAFETY: The timer runs on this thread, inside the dialog's modal loop.
+        let timer = unsafe { SetTimer(None, 0, 100, Some(read_dialog)) };
+        let answer = task_dialog(
+            HWND::default(),
+            PromptLevel::Info,
+            "Unsaved changes",
+            None,
+            &[
+                PromptButton::new("Save & Close"),
+                PromptButton::new("R&D"),
+                PromptButton::cancel("Cancel"),
+            ],
+        );
+        // SAFETY: The timer was created above on this thread.
+        unsafe { KillTimer(None, timer)? };
+
+        assert_eq!(answer?, Some(2));
+        assert_eq!(SHOWN.take(), ["Save & Close", "R&D", "Cancel"]);
+        Ok(())
     }
 }
