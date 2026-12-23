@@ -355,6 +355,23 @@ impl WindowsWindowState {
         let style = WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as _);
         let mut placement = self.placement()?;
         placement.rcNormalPosition = WorkspaceOffset::new(style, &info).to_workspace(rect);
+        self.set_minimized_placement(placement)
+    }
+
+    /// Resizes the window that a minimized window returns to. Ignored when it
+    /// returns to a maximized one, like resizing a maximized window.
+    fn resize_minimized(&self, width: i32, height: i32) -> Result<()> {
+        let mut placement = self.placement()?;
+        if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+            return Ok(());
+        }
+        let rect = &mut placement.rcNormalPosition;
+        rect.right = rect.left + width;
+        rect.bottom = rect.top + height;
+        self.set_minimized_placement(placement)
+    }
+
+    fn set_minimized_placement(&self, mut placement: WINDOWPLACEMENT) -> Result<()> {
         placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
         // SAFETY: The window is alive and `placement` outlives the call.
         unsafe { SetWindowPlacement(self.hwnd, &placement) }
@@ -1263,6 +1280,13 @@ impl PlatformWindow for WindowsWindow {
                 }
                 let size = size.to_device_pixels(this.state.scale_factor.get());
                 let (left, top, right, bottom) = this.state.border_offset.sides();
+                let width = size.width.0 + left + right;
+                let height = size.height.0 + top + bottom;
+                // SAFETY: The window is still alive and this task runs on its UI thread.
+                if unsafe { IsIconic(this.hwnd) }.as_bool() {
+                    this.state.resize_minimized(width, height).log_err();
+                    return;
+                }
                 // SAFETY: The window is still alive and this task runs on its UI thread.
                 unsafe {
                     SetWindowPos(
@@ -1270,8 +1294,8 @@ impl PlatformWindow for WindowsWindow {
                         None,
                         0,
                         0,
-                        size.width.0 + left + right,
-                        size.height.0 + top + bottom,
+                        width,
+                        height,
                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                     .context("unable to set window content size")
@@ -4835,6 +4859,80 @@ pub(crate) mod tests {
                 requested.to_device_pixels(scale)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resizing_a_minimized_window_changes_its_restored_size() -> anyhow::Result<()> {
+        use super::{IsIconic, SW_RESTORE, SW_SHOWMINNOACTIVE, ShowWindow};
+
+        let _desktop = private_desktop()?;
+        let requested = size(px(520.), px(360.));
+        for titlebar in [None, Some(gpui::TitlebarOptions::default())] {
+            let (before, minimized, after, viewport, scale) = inspect_window(
+                gpui::WindowBounds::Windowed,
+                titlebar,
+                async move |cx, hwnd, _| {
+                    let before = visible_frame(hwnd);
+                    // SAFETY: The test owns this live HWND on its private desktop.
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+                    update_and_wait(cx, |window| window.resize(requested)).await;
+                    // SAFETY: The test owns this live HWND on its private desktop.
+                    let minimized = unsafe {
+                        let minimized = IsIconic(hwnd).as_bool();
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        minimized
+                    };
+                    cx.foreground_executor().spawn(async {}).await;
+                    let (viewport, scale) = cx
+                        .update(|window, _| (window.viewport_size(), window.scale_factor()))
+                        .unwrap();
+                    (before, minimized, visible_frame(hwnd), viewport, scale)
+                },
+            )?;
+            assert!(minimized, "resizing must not restore the window");
+            assert_eq!(after.origin, before.origin);
+            assert_eq!(
+                viewport.to_device_pixels(scale),
+                requested.to_device_pixels(scale)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resizing_a_minimized_window_keeps_it_maximized_when_restored() -> anyhow::Result<()> {
+        use super::{IsIconic, IsZoomed, SW_RESTORE, SW_SHOWMINNOACTIVE, ShowWindow};
+
+        let _desktop = private_desktop()?;
+        let (before, minimized, after) = inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let state = |cx: &mut gpui::AsyncWindowContext| {
+                    // SAFETY: The test owns this live HWND.
+                    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+                    let bounds = cx.update(|window, _| window.window_bounds()).unwrap();
+                    (zoomed, bounds)
+                };
+                maximize(hwnd);
+                let before = state(cx);
+                // SAFETY: The test owns this live HWND on its private desktop.
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+                update_and_wait(cx, |window| window.resize(size(px(520.), px(360.)))).await;
+                // SAFETY: The test owns this live HWND on its private desktop.
+                let minimized = unsafe {
+                    let minimized = IsIconic(hwnd).as_bool();
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    minimized
+                };
+                cx.foreground_executor().spawn(async {}).await;
+                (before, minimized, state(cx))
+            },
+        )?;
+        assert!(minimized, "resizing must not restore the window");
+        assert!(before.0, "the window must start maximized");
+        assert_eq!(after, before);
         Ok(())
     }
 
