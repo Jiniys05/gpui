@@ -26,7 +26,7 @@ use windows::{
             Controls::{
                 TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TD_ERROR_ICON,
                 TD_INFORMATION_ICON, TD_WARNING_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
-                TDF_SIZE_TO_CONTENT, TDN_BUTTON_CLICKED, TaskDialogIndirect,
+                TDF_SIZE_TO_CONTENT, TDM_CLICK_BUTTON, TDN_BUTTON_CLICKED, TaskDialogIndirect,
             },
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
@@ -475,7 +475,22 @@ unsafe extern "system" fn close_dialog(hwnd: HWND, _: LPARAM) -> BOOL {
     let length = unsafe { GetClassNameW(hwnd, &mut class_name) } as usize;
     let dialog_class = w!("#32770");
     if class_name.get(..length) == Some(unsafe { dialog_class.as_wide() }) {
-        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).log_err() };
+        // A question or a message of a file dialog, such as whether to replace a file, has no
+        // close button and ignores `WM_CLOSE`. Decline it, or confirm it if that is all it offers.
+        // SAFETY: The enumerated window belongs to this thread.
+        let style = WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
+        if style.contains(WS_SYSMENU) {
+            // SAFETY: Posting to a live window has no other requirements.
+            unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).log_err() };
+        } else {
+            for button in [IDNO, IDOK] {
+                let button = WPARAM(button.0 as usize);
+                // SAFETY: The message carries no pointers, and unknown buttons are ignored.
+                unsafe {
+                    PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, button, LPARAM(0)).log_err()
+                };
+            }
+        }
     }
     TRUE
 }
@@ -724,6 +739,79 @@ mod tests {
 
         assert_eq!(answer?, Some(2));
         assert_eq!(SHOWN.take(), ["Save & Close", "R&D", "Cancel"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_closes_a_save_dialog_that_asks_to_replace_a_file() -> Result<()> {
+        use std::cell::Cell;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
+
+        thread_local! {
+            static ASKED: Cell<bool> = const { Cell::new(false) };
+            static TICKS: Cell<u32> = const { Cell::new(0) };
+        }
+
+        unsafe extern "system" fn act_in_dialog(hwnd: HWND, _: LPARAM) -> BOOL {
+            // SAFETY: The enumerated window belongs to this thread.
+            unsafe {
+                if TICKS.get() == 10
+                    && let Ok(save) = GetDlgItem(Some(hwnd), IDOK.0)
+                {
+                    // `BM_CLICK` can fail while the dialog is inactive.
+                    let _ = SetActiveWindow(hwnd);
+                    SendMessageW(save, BM_CLICK, None, None);
+                }
+                let mut class_name = [0u16; 32];
+                let length = GetClassNameW(hwnd, &mut class_name) as usize;
+                if String::from_utf16_lossy(&class_name[..length]) == "#32770"
+                    && GetWindow(hwnd, GW_OWNER).is_ok()
+                {
+                    ASKED.set(true);
+                    if TICKS.get() > 50 {
+                        // Answer the question rather than hang if cancelling never ends it.
+                        let no = WPARAM(IDNO.0 as usize);
+                        SendMessageW(hwnd, TDM_CLICK_BUTTON.0 as u32, Some(no), None);
+                    }
+                }
+            }
+            TRUE
+        }
+
+        unsafe extern "system" fn act(_: HWND, _: u32, _: usize, _: u32) {
+            TICKS.set(TICKS.get() + 1);
+            if TICKS.get() == 20 {
+                CANCELLATION.with_borrow(|cancellation| {
+                    if let Some(cancellation) = cancellation {
+                        cancellation.requested.store(true, Ordering::Release);
+                    }
+                });
+            }
+            // SAFETY: The callback only visits windows of the calling thread.
+            let _ =
+                unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(act_in_dialog), LPARAM(0)) };
+        }
+
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
+        let _desktop = crate::window::tests::private_desktop()?;
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        let name = format!("gpui-dialog-existing-{}.txt", std::process::id());
+        let file = std::env::temp_dir().join(&name);
+        std::fs::File::create_new(&file)?;
+        let _cleanup = gpui_util::defer(|| {
+            std::fs::remove_file(&file).log_err();
+        });
+        let cancellation = CancellationTimer::new(Cancellation::default())?;
+        // SAFETY: The timer runs on this thread, inside the dialog's modal loop.
+        let timer = unsafe { SetTimer(None, 0, 100, Some(act)) };
+        let saved = file_save_dialog(std::env::temp_dir(), Some(name), HWND::default());
+        // SAFETY: The timer was created above on this thread.
+        unsafe { KillTimer(None, timer)? };
+        drop(cancellation);
+
+        assert_eq!(saved?, None);
+        assert!(ASKED.get(), "the dialog did not ask to replace the file");
+        assert!(TICKS.get() <= 50, "the question stayed open");
         Ok(())
     }
 

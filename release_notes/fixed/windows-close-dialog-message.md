@@ -1,0 +1,1 @@
+gpui_platform_windows: Closing a window, or dropping the request, now also closes a file dialog that is showing a question or a message, such as whether to replace an existing file. The dialog used to stay on the screen, and its window was not destroyed, until the user answered.
