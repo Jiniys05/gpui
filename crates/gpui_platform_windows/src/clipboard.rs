@@ -131,9 +131,6 @@ fn png_fallback(item: &ClipboardItem) -> Option<Vec<u8>> {
 pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
     let result: Result<()> = (|| {
         let formats = prepare_formats(&item)?;
-        if formats.is_empty() {
-            return Ok(());
-        }
         anyhow::ensure!(!owner.is_invalid(), "missing clipboard owner");
         let Some(_clip) = ClipboardGuard::open(Some(owner)) else {
             return Ok(());
@@ -847,7 +844,14 @@ mod tests {
         assert!(actual.bytes().starts_with(image.bytes()));
         let after = ClipboardItem::new_string("after".into());
         write_to_clipboard(after.clone());
-        assert_eq!(read_from_clipboard(None), Some(after));
+        assert_eq!(read_from_clipboard(None), Some(after.clone()));
+        for entries in [vec![], vec![files(&[])]] {
+            write_to_clipboard(after.clone());
+            write_to_clipboard(ClipboardItem { entries });
+            // SAFETY: Counting formats has no preconditions.
+            assert_eq!(unsafe { CountClipboardFormats() }, 0);
+            assert_eq!(read_from_clipboard(None), None);
+        }
     }
 
     const GIF: &[u8] = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\0\
