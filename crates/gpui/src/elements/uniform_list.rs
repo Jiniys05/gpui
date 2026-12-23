@@ -536,8 +536,12 @@ impl Element for UniformList {
                             | ScrollStrategy::Center
                             | ScrollStrategy::Nearest => (offset_pixels, list_height),
                         };
-                        let is_above = item_top < scroll_top + top;
-                        let is_below = item_bottom > scroll_top + bottom;
+                        // A row that touches an edge can seem to cross it, because the heights and
+                        // the offset are rounded to the precision of `Pixels`.
+                        let hidden_above = scroll_top + top - item_top;
+                        let hidden_below = item_bottom - (scroll_top + bottom);
+                        let is_above = hidden_above.round_to_hundredth() > PrecisePixels::ZERO;
+                        let is_below = hidden_below.round_to_hundredth() > PrecisePixels::ZERO;
 
                         if scroll_strict || is_above || is_below {
                             let top_aligned = item_top - top;
@@ -847,6 +851,7 @@ mod test {
         TestAppContext, UniformListScrollHandle, VisualTestContext, Window, canvas, div, point, px,
         size, uniform_list,
     };
+    use itertools::Itertools as _;
     use std::{cell::RefCell, rc::Rc};
 
     struct TestList {
@@ -1598,6 +1603,51 @@ mod test {
                         .into_any_element()
                 });
                 assert!(!handle.is_scrollable(), "{count} rows at {scale_factor}x");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn scrolling_to_a_visible_row_keeps_the_position_at_fractional_scale_factors(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        for scale_factor in [1.25, 1.5, 1.75] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            for (row, visible) in (20..40).cartesian_product(2..6) {
+                let height = px((row * visible) as f32 / scale_factor);
+                let row = px(row as f32 / scale_factor);
+                for (first, strategy) in [0, 7].into_iter().cartesian_product([
+                    ScrollStrategy::Top,
+                    ScrollStrategy::Center,
+                    ScrollStrategy::Bottom,
+                    ScrollStrategy::Nearest,
+                ]) {
+                    let handle = UniformListScrollHandle::new();
+                    let base = handle.0.borrow().base_handle.clone();
+                    let offset = point(px(0.), -row * first as f32);
+                    base.set_offset(offset);
+                    for item in [first, first + visible - 1] {
+                        handle.scroll_to_item(item, strategy);
+                        cx.draw(point(px(0.), px(0.)), size(px(100.), height), |_, cx| {
+                            cx.new(|_| TestList {
+                                handle: handle.clone(),
+                                count: 20,
+                                row,
+                                padding: px(0.),
+                                flipped: false,
+                                rows: Rc::default(),
+                            })
+                            .into_any_element()
+                        });
+                        assert_eq!(
+                            base.offset(),
+                            offset,
+                            "{strategy:?} to row {item} of {visible} visible {row} rows \
+                             at {scale_factor}x"
+                        );
+                    }
+                }
             }
         }
     }
