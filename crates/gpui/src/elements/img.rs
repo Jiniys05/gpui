@@ -380,13 +380,19 @@ impl Element for Img {
                                 && style.size.width != Length::Auto
                                 && style.size.height != Length::Auto;
 
-                            // Layout limits each side on its own and then grows the height
-                            // to fit the ratio, so shrink an automatically sized image into
-                            // its pixel limits here.
+                            // Layout limits each side on its own and then only grows the
+                            // height to fit the ratio, so apply a set ratio and shrink an
+                            // automatically sized image into its pixel limits here. As in
+                            // CSS, a set ratio keeps the width of the image.
                             let both_auto = style.size.width == Length::Auto
                                 && style.size.height == Length::Auto;
-                            let image_size = if style.aspect_ratio.is_none() && both_auto {
-                                fit_within(image_size, &style.max_size, window.rem_size())
+                            let image_size = if both_auto {
+                                let height = style
+                                    .aspect_ratio
+                                    .filter(|ratio| ratio.is_finite() && *ratio > 0.)
+                                    .map_or(image_size.height, |ratio| image_size.width / ratio);
+                                let size = crate::size(image_size.width, height);
+                                fit_within(size, &style.max_size, window.rem_size())
                             } else {
                                 image_size
                             };
@@ -1695,6 +1701,57 @@ mod tests {
                 assert_eq!(
                     sprite.bounds.size,
                     size(px(120.), px(90.)).scale(window.scale_factor())
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn aspect_ratio_sets_the_height_of_an_image_without_set_sides(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let tall = test_image_with_size(200, 400);
+        let wide = test_image_with_size(400, 200);
+        let image = |image: &Arc<RenderImage>| img(ImageSource::Render(image.clone()));
+        for (case, element, expected) in [
+            (
+                "flatter than the image",
+                image(&tall).aspect_square(),
+                size(px(200.), px(200.)),
+            ),
+            (
+                "taller than the image",
+                image(&wide).aspect_square(),
+                size(px(400.), px(400.)),
+            ),
+            (
+                "maximum width",
+                image(&tall).aspect_square().max_w(px(100.)),
+                size(px(100.), px(100.)),
+            ),
+            (
+                "maximum height",
+                image(&tall).aspect_square().max_h(px(100.)),
+                size(px(100.), px(100.)),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |_, _| {
+                div()
+                    .w(px(500.))
+                    .h(px(500.))
+                    .child(element.object_fit(ObjectFit::Fill))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("loaded image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds.size,
+                    expected.scale(window.scale_factor()),
+                    "{case}"
                 );
             });
         }
