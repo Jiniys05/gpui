@@ -4968,12 +4968,7 @@ impl ScrollHandle {
     pub fn set_offset(&self, position: Point<Pixels>) {
         let mut state = self.0.borrow_mut();
         state.scroll_to_bottom = false;
-        if state
-            .active_item
-            .is_some_and(|item| item.hidden_at.is_some())
-        {
-            state.active_item = None;
-        }
+        state.active_item = None;
         // `max_offset` rounds to the precision of `Pixels`. Setting the offset it returned
         // has to reach the exact end.
         let precise = |offset: Pixels, max: PrecisePixels| {
@@ -8235,6 +8230,41 @@ mod tests {
         });
 
         assert_eq!(handle.offset().y, px(-10.));
+    }
+
+    #[gpui::test]
+    fn set_offset_replaces_a_pending_scroll_to_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let mut draw = |rows: usize| {
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let list = div()
+                    .id("list")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .children((0..rows).map(|_| div().h(px(50.))));
+                ScrollView::wrap(list, cx)
+            });
+        };
+        draw(10);
+
+        for request in [
+            ScrollHandle::scroll_to_item,
+            ScrollHandle::scroll_to_top_of_item,
+        ] {
+            request(&handle, 7);
+            handle.set_offset(point(px(0.), px(-10.)));
+            draw(10);
+            assert_eq!(handle.offset().y, px(-10.));
+
+            // The requested row does not exist yet.
+            request(&handle, 11);
+            handle.set_offset(point(px(0.), px(-20.)));
+            draw(10);
+            draw(12);
+            assert_eq!(handle.offset().y, px(-20.));
+        }
     }
 
     #[gpui::test]
