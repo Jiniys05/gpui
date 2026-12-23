@@ -4,18 +4,22 @@ use std::ptr;
 use windows::{
     Win32::{
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatGif, GUID_ContainerFormatPng,
-            GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, IWICMetadataQueryReader,
-            IWICPixelFormatInfo, WICBitmapEncoderNoCache, WICConvertBitmapSource,
-            WICDecodeMetadataCacheOnDemand,
+            CLSID_WICImagingFactory, GUID_ContainerFormatGif, GUID_ContainerFormatJpeg,
+            GUID_ContainerFormatPng, GUID_ContainerFormatTiff, GUID_WICPixelFormat32bppBGRA,
+            IWICBitmapFrameDecode, IWICImagingFactory, IWICMetadataQueryReader,
+            IWICPixelFormatInfo, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+            WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
+            WICBitmapTransformOptions, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+            WICBitmapTransformRotate270, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::PROPVARIANT},
         UI::Shell::{IStream_Read, IStream_Reset, IStream_Size, SHCreateMemStream},
     },
-    core::{Interface as _, PCWSTR, w},
+    core::{GUID, Interface as _, PCWSTR, w},
 };
 
-/// Encodes the first frame with the WIC codecs installed on this machine.
+/// Encodes the first frame with the WIC codecs installed on this machine, turned
+/// the way its metadata says to show it.
 pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<Vec<u8>> {
     let ImageDecodeLimits {
         max_image_bytes,
@@ -40,7 +44,8 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
         let frame = decoder.GetFrame(0)?;
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
-        let gif = decoder.GetContainerFormat()? == GUID_ContainerFormatGif;
+        let container = decoder.GetContainerFormat()?;
+        let gif = container == GUID_ContainerFormatGif;
         let limit = if gif || decoder.GetFrameCount()? > 1 {
             max_frame_bytes
         } else {
@@ -57,7 +62,7 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
             "clipboard image exceeds the decode limit"
         );
 
-        let (canvas_width, canvas_height, left, top) = if gif {
+        let (mut canvas_width, mut canvas_height, left, top) = if gif {
             let screen = decoder.GetMetadataQueryReader()?;
             let descriptor = frame.GetMetadataQueryReader()?;
             (
@@ -82,7 +87,17 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
             "clipboard canvas exceeds the decode limit"
         );
 
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
+        let mut source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
+        // The PNG has no orientation of its own, so its pixels have to be turned.
+        if let Some(transform) = orientation_transform(&container, &frame) {
+            // A rotator reads its source out of order, which is slow without a bitmap.
+            let bitmap = factory.CreateBitmapFromSource(&source, WICBitmapCacheOnLoad)?;
+            let rotator = factory.CreateBitmapFlipRotator()?;
+            rotator.Initialize(&bitmap, transform)?;
+            rotator.GetSize(&mut width, &mut height)?;
+            (canvas_width, canvas_height) = (width, height);
+            source = rotator.cast()?;
+        }
         let output = SHCreateMemStream(None).context("creating PNG output stream")?;
         let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, ptr::null())?;
         encoder.Initialize(&output, WICBitmapEncoderNoCache)?;
@@ -125,6 +140,41 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
         IStream_Read(&output, png.as_mut_ptr().cast(), len)?;
         Ok(png)
     }
+}
+
+/// The transform that shows the frame of a JPEG or TIFF upright, if it needs one.
+fn orientation_transform(
+    container: &GUID,
+    frame: &IWICBitmapFrameDecode,
+) -> Option<WICBitmapTransformOptions> {
+    let query = if *container == GUID_ContainerFormatJpeg {
+        w!("/app1/ifd/{ushort=274}")
+    } else if *container == GUID_ContainerFormatTiff {
+        w!("/ifd/{ushort=274}")
+    } else {
+        return None;
+    };
+    let mut value = PROPVARIANT::default();
+    // SAFETY: The query is static and null-terminated. The initialized output
+    // is cleared by PROPVARIANT's destructor. A missing orientation is an error.
+    unsafe {
+        let reader = frame.GetMetadataQueryReader().ok()?;
+        reader.GetMetadataByName(query, &mut value).ok()?;
+    }
+    // WIC flips an image before it turns it clockwise.
+    let flip_and_turn = |turn: WICBitmapTransformOptions| {
+        WICBitmapTransformOptions(turn.0 | WICBitmapTransformFlipHorizontal.0)
+    };
+    Some(match u32::try_from(&value).ok()? {
+        2 => WICBitmapTransformFlipHorizontal,
+        3 => WICBitmapTransformRotate180,
+        4 => WICBitmapTransformFlipVertical,
+        5 => flip_and_turn(WICBitmapTransformRotate270),
+        6 => WICBitmapTransformRotate90,
+        7 => flip_and_turn(WICBitmapTransformRotate90),
+        8 => WICBitmapTransformRotate270,
+        _ => return None,
+    })
 }
 
 /// # Safety

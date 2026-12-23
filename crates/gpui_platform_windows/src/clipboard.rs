@@ -866,6 +866,70 @@ mod tests {
         assert!(error.to_string().contains("canvas exceeds"), "{error}");
     }
 
+    /// A 2x3 grayscale TIFF whose six pixels are all different.
+    fn tiff_with_orientation(orientation: u16) -> Vec<u8> {
+        let entries: [(u16, u16, u32); 9] = [
+            (256, 3, 2),
+            (257, 3, 3),
+            (258, 3, 8),
+            (259, 3, 1),
+            (262, 3, 1),
+            (273, 4, 8),
+            (274, 3, orientation.into()),
+            (278, 3, 3),
+            (279, 4, 6),
+        ];
+        let mut tiff = b"II*\0".to_vec();
+        // The pixels come before the directory, padded to an even offset.
+        tiff.extend(16u32.to_le_bytes());
+        tiff.extend([0, 50, 100, 150, 200, 250, 0, 0]);
+        tiff.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, value) in entries {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(kind.to_le_bytes());
+            tiff.extend(1u32.to_le_bytes());
+            tiff.extend(value.to_le_bytes());
+        }
+        tiff.extend(0u32.to_le_bytes());
+        tiff
+    }
+
+    #[test]
+    fn clipboard_png_is_turned_the_way_the_image_is_shown() {
+        use image::metadata::Orientation;
+
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let jpeg_with_orientation = |orientation: u16| {
+            let mut jpeg =
+                include_bytes!("../../gpui/examples/image/exif-orientation-rotate-180.jpg")
+                    .to_vec();
+            // The value of the only EXIF entry, which is big-endian.
+            assert_eq!(jpeg[40..50], [1, 0x12, 0, 3, 0, 0, 0, 1, 0, 3]);
+            jpeg[48..50].copy_from_slice(&orientation.to_be_bytes());
+            jpeg
+        };
+        let convert = |bytes: &[u8]| {
+            let png = crate::wic::convert_to_png(bytes, ImageDecodeLimits::default()).unwrap();
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap()
+        };
+        let files: [(&str, &dyn Fn(u16) -> Vec<u8>); 2] = [
+            ("JPEG", &jpeg_with_orientation),
+            ("TIFF", &tiff_with_orientation),
+        ];
+        for (format, file) in files {
+            let stored = convert(&file(1));
+            // Values outside of 1 to 8 mean nothing and leave the image as it is.
+            for value in 0..=9 {
+                let mut expected = stored.clone();
+                if let Some(orientation) = Orientation::from_exif(value) {
+                    expected.apply_orientation(orientation);
+                }
+                let converted = convert(&file(value.into()));
+                assert!(converted == expected, "{format} with orientation {value}");
+            }
+        }
+    }
+
     #[test]
     fn clipboard_png_uses_the_bytes_and_skips_failed_conversions() {
         let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
