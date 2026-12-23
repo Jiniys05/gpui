@@ -1760,7 +1760,8 @@ impl Element for InteractiveText {
                 }
 
                 // Text can move under a still pointer, which no mouse move reports.
-                let moved_index = (self.hover_listener.is_some()
+                let moved_index = ((self.hover_listener.is_some()
+                    || self.tooltip_builder.is_some())
                     && interactive_state.hovered_index.get().is_some()
                     && !window.last_input_was_touch())
                 .then(|| {
@@ -3610,6 +3611,72 @@ mod tests {
         assert_eq!(hover(12, cx), []);
         wait(cx);
         assert!(matches!(hover(12, cx)[..], [("second tip", _)]));
+    }
+
+    #[crate::test]
+    fn interactive_text_tooltip_changes_when_the_text_moves(cx: &mut TestAppContext) {
+        type DrawnTips = Rc<RefCell<Vec<char>>>;
+
+        struct Tip {
+            character: char,
+            drawn: DrawnTips,
+        }
+
+        impl Render for Tip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                self.drawn.borrow_mut().push(self.character);
+                div().size(px(8.))
+            }
+        }
+
+        struct TooltipView {
+            source: &'static str,
+            layout: TextLayout,
+            drawn: DrawnTips,
+        }
+
+        impl Render for TooltipView {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let source = self.source;
+                let text = StyledText::new(source);
+                self.layout = text.layout().clone();
+                let drawn = self.drawn.clone();
+                div().child(
+                    InteractiveText::new("links", text).tooltip(move |index, _, cx| {
+                        let character = source[index..].chars().next()?;
+                        let drawn = drawn.clone();
+                        Some(cx.new(|_| Tip { character, drawn }).into())
+                    }),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| TooltipView {
+            source: "aaaa\nbbbb",
+            layout: TextLayout::default(),
+            drawn: DrawnTips::default(),
+        });
+        let (layout, drawn) =
+            view.read_with(cx, |view, _| (view.layout.clone(), view.drawn.clone()));
+        let pointer = layout.position_for_index(5).unwrap() + point(px(1.), px(1.));
+        cx.simulate_mouse_move(pointer, None, Default::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(drawn.take().last(), Some(&'b'));
+
+        view.update(cx, |view, cx| {
+            view.source = "aaaaaaaa\ncccc";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        drawn.take();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert_eq!(drawn.take(), ['c']);
     }
 
     #[crate::test]
