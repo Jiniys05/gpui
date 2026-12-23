@@ -2704,7 +2704,8 @@ mod tests {
 
         let platform = super::WindowsPlatform::new(true)?;
         let name = format!("gpui-recent-{}.txt", std::process::id());
-        let document = std::env::temp_dir().join(&name);
+        // Windows may leave files in the temporary folder out of the recent items.
+        let document = std::env::current_exe()?.with_file_name(&name);
         std::fs::write(&document, "")?;
         platform.add_recent_document(&document.canonicalize()?);
 
