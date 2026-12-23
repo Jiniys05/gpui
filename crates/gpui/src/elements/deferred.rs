@@ -1,6 +1,6 @@
 use crate::{
     AnyElement, App, Bounds, Element, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Window,
+    Pixels, Window, window::DeferredDrawId,
 };
 
 /// Builds a `Deferred` element, which delays the layout and paint of its child.
@@ -8,6 +8,7 @@ pub fn deferred(child: impl IntoElement) -> Deferred {
     Deferred {
         child: Some(child.into_any_element()),
         priority: 0,
+        draw_id: None,
     }
 }
 
@@ -16,6 +17,7 @@ pub fn deferred(child: impl IntoElement) -> Deferred {
 pub struct Deferred {
     child: Option<AnyElement>,
     priority: usize,
+    draw_id: Option<DeferredDrawId>,
 }
 
 impl Deferred {
@@ -62,7 +64,7 @@ impl Element for Deferred {
     ) {
         let child = self.child.take().unwrap();
         let element_offset = window.element_offset();
-        window.defer_draw(child, element_offset, self.priority, None)
+        self.draw_id = window.push_deferred_draw(child, element_offset, self.priority, None);
     }
 
     fn paint(
@@ -72,9 +74,12 @@ impl Element for Deferred {
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         _prepaint: &mut Self::PrepaintState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
+        if let Some(draw_id) = self.draw_id.take() {
+            window.mark_deferred_tab_stops(draw_id);
+        }
     }
 }
 

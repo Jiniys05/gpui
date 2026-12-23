@@ -10653,6 +10653,84 @@ mod tests {
     }
 
     #[gpui::test]
+    fn deferred_tab_stops_stay_in_their_tab_group(cx: &mut TestAppContext) {
+        struct Menu {
+            item: FocusHandle,
+            nested: FocusHandle,
+            renders: usize,
+        }
+
+        impl Render for Menu {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                // The nested draw has a lower priority, so it is painted before the outer one.
+                let nested = crate::deferred(div().track_focus(&self.nested));
+                let outer = div()
+                    .child(div().tab_group().tab_index(1).tab_stop(false).child(nested))
+                    .child(div().track_focus(&self.item));
+                div()
+                    .tab_group()
+                    .tab_index(1)
+                    .tab_stop(false)
+                    .child(crate::deferred(outer).with_priority(1))
+            }
+        }
+
+        struct Root {
+            menu: Entity<Menu>,
+            before: FocusHandle,
+            after: FocusHandle,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().track_focus(&self.after))
+                    .child(
+                        self.menu
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(50.))),
+                    )
+                    .child(div().track_focus(&self.before))
+            }
+        }
+
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            menu: cx.new(|cx| Menu {
+                item: cx.focus_handle().tab_stop(true),
+                nested: cx.focus_handle().tab_stop(true),
+                renders: 0,
+            }),
+            before: cx.focus_handle().tab_stop(true),
+            after: cx.focus_handle().tab_stop(true).tab_index(2),
+        });
+
+        let assert_order = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let root = root.read(cx);
+                let menu = root.menu.read(cx);
+                let order = [&root.before, &menu.item, &menu.nested, &root.after].map(Clone::clone);
+                window.blur(cx);
+                for expected in &order {
+                    window.focus_next(cx);
+                    assert_eq!(window.focused(cx).as_ref(), Some(expected));
+                }
+            });
+            cx.run_until_parked();
+        };
+        cx.run_until_parked();
+        assert_order(cx);
+
+        // The menu and what it defers are reused from the previous frame.
+        let menu = root.read_with(cx, |root, _| root.menu.clone());
+        let renders = menu.read_with(cx, |menu, _| menu.renders);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(menu.read_with(cx, |menu, _| menu.renders), renders);
+        assert_order(cx);
+    }
+
+    #[gpui::test]
     fn hidden_element_is_left_out_of_the_tab_order(cx: &mut TestAppContext) {
         struct HiddenTabStop {
             handles: [FocusHandle; 3],

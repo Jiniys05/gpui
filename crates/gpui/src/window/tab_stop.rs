@@ -1,10 +1,10 @@
 use std::fmt::Debug;
 
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::scene::{BufferRetention, shrink_map, shrink_vec};
-use crate::{FocusHandle, FocusId};
+use crate::{FocusHandle, FocusId, window::DeferredDrawId};
 
 #[derive(Debug, Default)]
 struct TabStopRetention {
@@ -36,6 +36,11 @@ pub(super) enum TabStopOperation {
     InsertContainer(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    /// The place of a deferred draw in the element tree. Its tab stops, recorded elsewhere
+    /// between `DeferredStart` and `DeferredEnd`, belong to the group that is open here.
+    Deferred(DeferredDrawId),
+    DeferredStart(DeferredDrawId),
+    DeferredEnd,
     /// What follows is drawn over everything before it, which Tab can no longer reach.
     Cover,
 }
@@ -45,9 +50,12 @@ impl TabStopOperation {
         match self {
             TabStopOperation::Insert(focus_handle)
             | TabStopOperation::InsertContainer(focus_handle) => Some(focus_handle),
-            TabStopOperation::Group(_) | TabStopOperation::GroupEnd | TabStopOperation::Cover => {
-                None
-            }
+            TabStopOperation::Group(_)
+            | TabStopOperation::GroupEnd
+            | TabStopOperation::Deferred(_)
+            | TabStopOperation::DeferredStart(_)
+            | TabStopOperation::DeferredEnd
+            | TabStopOperation::Cover => None,
         }
     }
 }
@@ -187,16 +195,56 @@ impl TabStopMap {
             return;
         }
         self.nodes.clear();
+        let history = self.insertion_history.as_slice();
+        let uncovered = history
+            .iter()
+            .rposition(|op| matches!(op, TabStopOperation::Cover))
+            .map_or(0, |index| index + 1);
+        let placed_draws = history[uncovered..]
+            .iter()
+            .filter_map(|op| match op {
+                TabStopOperation::Deferred(draw_id) => Some(*draw_id),
+                _ => None,
+            })
+            .collect::<FxHashSet<_>>();
+        // A deferred draw can be painted before the one it is nested in, so the tab stops of
+        // each are added once the group at its place is known.
+        let mut deferred_ranges = FxHashMap::default();
+        let mut pending_draws = Vec::new();
         let mut group = SmallVec::<[TabStopPathSegment; 3]>::new();
-        for (index, op) in self.insertion_history.iter().enumerate() {
+        let mut range = uncovered..history.len();
+        loop {
+            let Some(index) = range.next() else {
+                let next =
+                    std::iter::from_fn(|| pending_draws.pop()).find_map(|(draw_id, draw_group)| {
+                        Some((deferred_ranges.remove(&draw_id)?, draw_group))
+                    });
+                let Some((next_range, next_group)) = next else {
+                    break;
+                };
+                range = next_range;
+                group = next_group;
+                continue;
+            };
+            let op = &history[index];
             match op {
+                TabStopOperation::Deferred(draw_id) => {
+                    pending_draws.push((*draw_id, group.clone()));
+                }
+                TabStopOperation::DeferredStart(draw_id) if placed_draws.contains(draw_id) => {
+                    let end = history[range.clone()]
+                        .iter()
+                        .position(|op| matches!(op, TabStopOperation::DeferredEnd))
+                        .map_or(range.end, |offset| range.start + offset);
+                    deferred_ranges.insert(*draw_id, range.start..end);
+                    range.start = end;
+                }
+                TabStopOperation::DeferredStart(_)
+                | TabStopOperation::DeferredEnd
+                | TabStopOperation::Cover => {}
                 TabStopOperation::Group(tab_index) => group.push((*tab_index, index)),
                 TabStopOperation::GroupEnd => {
                     group.pop();
-                }
-                TabStopOperation::Cover => {
-                    self.nodes.clear();
-                    group.clear();
                 }
                 TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
                     let tab_index = match op {
@@ -256,6 +304,9 @@ impl TabStopMap {
             }
             TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
             TabStopOperation::GroupEnd => self.end_group(),
+            TabStopOperation::Deferred(_)
+            | TabStopOperation::DeferredStart(_)
+            | TabStopOperation::DeferredEnd => self.insertion_history.push(op.clone()),
             TabStopOperation::Cover => self.cover(),
         }
     }
@@ -309,6 +360,9 @@ impl TabStopMap {
                 }
                 TabStopOperation::Group(index) => TabStopSnapshot::Group(*index),
                 TabStopOperation::GroupEnd => TabStopSnapshot::End,
+                TabStopOperation::Deferred(_) => TabStopSnapshot::Deferred,
+                TabStopOperation::DeferredStart(_) => TabStopSnapshot::DeferredStart,
+                TabStopOperation::DeferredEnd => TabStopSnapshot::DeferredEnd,
                 TabStopOperation::Cover => TabStopSnapshot::Cover,
             })
             .collect()
@@ -320,6 +374,9 @@ impl TabStopMap {
 pub(crate) enum TabStopSnapshot {
     Group(isize),
     End,
+    Deferred,
+    DeferredStart,
+    DeferredEnd,
     Cover,
     Insert(Option<usize>, isize, bool),
 }
@@ -329,7 +386,7 @@ mod tests {
     use itertools::Itertools as _;
 
     use super::{TabStopMap, TabStopOperation};
-    use crate::{FocusHandle, FocusId, focus::FocusRegistry};
+    use crate::{FocusHandle, FocusId, focus::FocusRegistry, window::DeferredDrawId};
 
     #[test]
     fn test_tab_handles() {
@@ -594,6 +651,33 @@ mod tests {
                 .map(|handle| handle.id),
             Some(last.id)
         );
+    }
+
+    #[test]
+    fn test_deferred_draw_placed_below_a_cover_keeps_its_tab_stops() {
+        let focus_map = FocusRegistry::default();
+        let mut tab_index_map = TabStopMap::default();
+        let covered = focus_map.allocate().tab_stop(true);
+        let deferred = focus_map.allocate().tab_stop(true);
+        let last = focus_map.allocate().tab_stop(true).tab_index(1);
+        let draw_id = DeferredDrawId::default();
+
+        tab_index_map.begin_group(2);
+        tab_index_map.insert(covered);
+        tab_index_map.apply(&TabStopOperation::Deferred(draw_id));
+        tab_index_map.end_group();
+        tab_index_map.apply(&TabStopOperation::Cover);
+        tab_index_map.insert(last.clone());
+        tab_index_map.apply(&TabStopOperation::DeferredStart(draw_id));
+        tab_index_map.insert(deferred.clone());
+        tab_index_map.apply(&TabStopOperation::DeferredEnd);
+
+        let first = tab_index_map.next(None).unwrap();
+        assert_eq!(first.id, deferred.id);
+        let second = tab_index_map.next(Some(&first.id)).unwrap();
+        assert_eq!(second.id, last.id);
+        let third = tab_index_map.next(Some(&second.id)).unwrap();
+        assert_eq!(third.id, deferred.id);
     }
 
     #[test]

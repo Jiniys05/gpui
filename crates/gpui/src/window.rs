@@ -94,9 +94,10 @@ pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
+pub(crate) use frame_records::DeferredDrawId;
 use frame_records::{
-    CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
-    FrameRecords, FrameRecordsCheckpoint, FreedRecords,
+    CheckoutSlot, DragOverHoverBinding, ElementStateId, FrameRecordId, FrameRecords,
+    FrameRecordsCheckpoint, FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
@@ -5691,6 +5692,10 @@ impl Window {
                     .accessed_entities
                     .clone();
                 self.record_paint(record_id, |window| {
+                    window
+                        .rendered_frame
+                        .records
+                        .push_tab_stop(tab_stop::TabStopOperation::DeferredStart(draw_id));
                     cx.extend_accessed_entities(&accessed_entities, |cx| {
                         window.with_rendered_view(current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
@@ -5702,6 +5707,10 @@ impl Window {
                             });
                         });
                     });
+                    window
+                        .rendered_frame
+                        .records
+                        .push_tab_stop(tab_stop::TabStopOperation::DeferredEnd);
                 });
                 self.element_id_stack.clear();
                 self.text_style_stack.clear();
@@ -6494,9 +6503,20 @@ impl Window {
         priority: usize,
         content_mask: Option<ContentMask<Pixels>>,
     ) {
+        self.push_deferred_draw(element, absolute_offset, priority, content_mask);
+    }
+
+    /// Like [`Self::defer_draw`], but returns the draw, unless the element is invisible.
+    pub(crate) fn push_deferred_draw(
+        &mut self,
+        element: AnyElement,
+        absolute_offset: Point<Pixels>,
+        priority: usize,
+        content_mask: Option<ContentMask<Pixels>>,
+    ) -> Option<DeferredDrawId> {
         self.invalidator.debug_assert_prepaint();
         if self.in_invisible_element {
-            return;
+            return None;
         }
         let parent_node = self.rendered_frame.dispatch_tree.active_node_id().unwrap();
         let draw_id = self.rendered_frame.deferred_draws.insert(DeferredDraw {
@@ -6519,6 +6539,14 @@ impl Window {
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
         self.rendered_frame.active_deferred_draws.push(draw_id);
+        Some(draw_id)
+    }
+
+    /// Puts the tab stops of a deferred draw into the tab group that is being painted.
+    pub(crate) fn mark_deferred_tab_stops(&mut self, draw_id: DeferredDrawId) {
+        self.rendered_frame
+            .records
+            .push_tab_stop(tab_stop::TabStopOperation::Deferred(draw_id));
     }
 
     /// Creates a new painting layer. A "layer" is a batch of geometry that are
