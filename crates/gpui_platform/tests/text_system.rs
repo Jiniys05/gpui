@@ -3135,6 +3135,40 @@ fn adding_fonts_resolves_families_that_failed_to_resolve_before() -> Result<()> 
 }
 
 #[test]
+fn a_missing_family_changes_nothing_else_about_the_font() -> Result<()> {
+    let text_system = TextSystem::new(gpui_platform::current_text_system());
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(LILEX_BOLD),
+        Cow::Borrowed(IBM_PLEX),
+    ])?;
+
+    // Lilex is the first family the text system tries instead of a missing one.
+    let lilex = font("Lilex");
+    let regular = text_system.resolve_font(&lilex);
+    for requested in [
+        lilex.clone().bold(),
+        Font {
+            features: FontFeatures::disable_ligatures(),
+            ..lilex.clone()
+        },
+        Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["IBM Plex Sans".into()])),
+            ..lilex
+        },
+    ] {
+        let expected = text_system.resolve_font(&requested);
+        assert_ne!(expected, regular, "{requested:?}");
+        let missing = Font {
+            family: "Missing Family".into(),
+            ..requested
+        };
+        assert_eq!(text_system.resolve_font(&missing), expected, "{missing:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn color_glyphs_are_shaped_as_emoji() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;

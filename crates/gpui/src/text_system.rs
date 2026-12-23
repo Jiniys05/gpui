@@ -550,7 +550,8 @@ impl TextSystem {
     }
 
     /// Resolves the specified font, falling back to the default font stack if
-    /// the font fails to load.
+    /// the font fails to load. Only the family changes then: the weight, style,
+    /// features and fallbacks stay as requested.
     ///
     /// # Panics
     ///
@@ -809,7 +810,16 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                // Look for the family by itself first, so that every weight and style
+                // of a missing font shares the cached lookups of missing fallbacks.
+                let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
+                    let font_id = lookup_font(fallback)?;
+                    let requested = Font {
+                        family: fallback.family.clone(),
+                        ..font.clone()
+                    };
+                    lookup_font(&requested).or(Some(font_id))
+                });
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -1799,6 +1809,7 @@ pub(crate) mod font_resolution_tests {
     fn caches_resolved_font_fallbacks() {
         let mut text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
         let requested = font("Missing Font").bold().italic();
+        let substitute = font("Arial").bold().italic();
         let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
         {
             let mut font_ids = text_system.fonts.write();
@@ -1806,11 +1817,12 @@ pub(crate) mod font_resolution_tests {
             for fallback in &text_system.fallback_font_stack {
                 font_ids.insert(fallback.clone(), missing.clone());
             }
-            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
+            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(41)));
+            font_ids.insert(substitute.clone(), CachedFont::Direct(FontId(42)));
         }
 
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
-        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(substitute));
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
