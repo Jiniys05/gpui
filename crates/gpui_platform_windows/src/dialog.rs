@@ -340,6 +340,8 @@ fn file_save_dialog(
     }];
     // SAFETY: The filters and owner live through Show. GetResult follows a successful Show.
     let item = unsafe {
+        // Without this the user can save into folders that have no path, such as "Libraries".
+        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
         dialog.SetFileTypes(&filters)?;
         if let Err(error) = dialog.Show(Some(window)) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
@@ -875,6 +877,84 @@ mod tests {
         }
 
         assert_eq!(returned, [Some(0), Some(1), Some(2), Some(3)]);
+        Ok(())
+    }
+
+    #[test]
+    fn save_dialog_refuses_folders_without_a_path() -> Result<()> {
+        use std::cell::Cell;
+        use windows::Win32::UI::{
+            Controls::TDM_CLICK_BUTTON, Input::KeyboardAndMouse::SetActiveWindow,
+        };
+
+        thread_local! {
+            static TICKS: Cell<u32> = const { Cell::new(0) };
+        }
+
+        unsafe extern "system" fn enter_name(hwnd: HWND, _: LPARAM) -> BOOL {
+            let mut class_name = [0u16; 32];
+            // SAFETY: The enumerated child window is live and the buffer is writable.
+            let length = unsafe { GetClassNameW(hwnd, &mut class_name) } as usize;
+            if String::from_utf16_lossy(&class_name[..length]) == "Edit" {
+                // Open "Libraries" first, then save a file there.
+                let name = if TICKS.get() == 10 {
+                    w!("::{031E4825-7B94-4DC3-B131-E946B44C8DD5}")
+                } else {
+                    w!("gpui-dialog-new.txt")
+                };
+                // SAFETY: The control copies the static, null-terminated string.
+                unsafe {
+                    SendMessageW(hwnd, WM_SETTEXT, None, Some(LPARAM(name.as_ptr() as isize)))
+                };
+            }
+            TRUE
+        }
+
+        unsafe extern "system" fn save_in_dialog(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: The enumerated window belongs to this thread.
+            unsafe {
+                if TICKS.get() > 30 {
+                    // The dialog's message about the folder only closes with its button.
+                    if GetWindow(hwnd, GW_OWNER).is_ok() {
+                        SendMessageW(
+                            hwnd,
+                            TDM_CLICK_BUTTON.0 as u32,
+                            Some(WPARAM(IDOK.0 as usize)),
+                            None,
+                        );
+                    }
+                    return close_dialog(hwnd, lparam);
+                }
+                if matches!(TICKS.get(), 10 | 20)
+                    && let Ok(save) = GetDlgItem(Some(hwnd), IDOK.0)
+                {
+                    // `BM_CLICK` can fail while the dialog is inactive.
+                    let _ = SetActiveWindow(hwnd);
+                    let _ = EnumChildWindows(Some(hwnd), Some(enter_name), lparam);
+                    SendMessageW(save, BM_CLICK, None, None);
+                }
+            }
+            TRUE
+        }
+
+        unsafe extern "system" fn save(_: HWND, _: u32, _: usize, _: u32) {
+            TICKS.set(TICKS.get() + 1);
+            // SAFETY: The callback only visits windows of the calling thread.
+            let _ =
+                unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(save_in_dialog), LPARAM(0)) };
+        }
+
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
+        let _desktop = crate::window::tests::private_desktop()?;
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        // SAFETY: The timer runs on this thread, inside the dialog's modal loop.
+        let timer = unsafe { SetTimer(None, 0, 100, Some(save)) };
+        let saved = file_save_dialog(std::env::temp_dir(), None, HWND::default());
+        // SAFETY: The timer was created above on this thread.
+        unsafe { KillTimer(None, timer)? };
+
+        // The dialog stays open until the timer cancels it.
+        assert_eq!(saved?, None);
         Ok(())
     }
 }

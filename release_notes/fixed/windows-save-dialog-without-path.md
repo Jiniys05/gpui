@@ -1,0 +1,1 @@
+gpui_platform_windows: `prompt_for_new_path` no longer fails, or returns a path in a hidden folder, when the user saves into a place without a path such as "Libraries" or "This PC". The save dialog now asks for another folder, like the open dialog does.
