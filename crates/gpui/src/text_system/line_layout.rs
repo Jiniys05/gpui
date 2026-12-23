@@ -2267,13 +2267,59 @@ fn direction_in_paint_order(
     }
 }
 
-fn cluster_advance(paint_clusters: &[ShapedCluster], paint_ix: usize, end_x: Pixels) -> Pixels {
-    (paint_clusters
+fn cluster_right(paint_clusters: &[ShapedCluster], paint_ix: usize, end_x: Pixels) -> Pixels {
+    paint_clusters
         .get(paint_ix + 1)
-        .map(|next| next.x)
-        .unwrap_or(end_x)
-        - paint_clusters[paint_ix].x)
-        .max(Pixels::ZERO)
+        .map_or(end_x, |next| next.x)
+        .max(paint_clusters[paint_ix].x)
+}
+
+#[derive(Clone, Copy)]
+struct CaretStop {
+    x: Pixels,
+    index: usize,
+    /// Whether the cluster that the caret belongs to is to the right of the caret.
+    before_cluster: bool,
+}
+
+/// Caret stops from left to right. The caret before a cluster is on its leading side, which is
+/// the right one for right-to-left text.
+fn caret_stops(
+    paint_clusters: &CaretClusters,
+    line_clusters: &CaretClusters,
+    indices: &[usize],
+    len: usize,
+    end_x: Pixels,
+) -> Vec<CaretStop> {
+    let mut stops = Vec::with_capacity(paint_clusters.paint.len() + 1);
+    for (ix, cluster) in paint_clusters.paint.iter().enumerate() {
+        let Some(direction) = cluster_writing_direction(line_clusters, cluster.index) else {
+            continue;
+        };
+        let stop = |index, before_cluster| CaretStop {
+            x: if before_cluster {
+                cluster.x
+            } else {
+                cluster_right(&paint_clusters.paint, ix, end_x)
+            },
+            index,
+            before_cluster,
+        };
+        let left_to_right = direction == WritingDirection::LeftToRight;
+        if cluster.index != len {
+            stops.push(stop(cluster.index, left_to_right));
+        }
+        if Some(&cluster.index) == indices.last() {
+            stops.push(stop(len, !left_to_right));
+        }
+    }
+    stops.sort_by(|left, right| {
+        left.x
+            .partial_cmp(&right.x)
+            .unwrap_or(cmp::Ordering::Equal)
+            .then(left.index.cmp(&right.index))
+    });
+    stops
 }
 
 fn visual_caret_stops(
@@ -2283,35 +2329,10 @@ fn visual_caret_stops(
     len: usize,
     end_x: Pixels,
 ) -> Vec<usize> {
-    let mut points = Vec::with_capacity(paint_clusters.paint.len() + 1);
-    for (ix, cluster) in paint_clusters.paint.iter().enumerate() {
-        let Some(direction) = cluster_writing_direction(line_clusters, cluster.index) else {
-            continue;
-        };
-        let left = cluster.x;
-        let right = || left + cluster_advance(&paint_clusters.paint, ix, end_x);
-        if cluster.index != len {
-            let x = match direction {
-                WritingDirection::LeftToRight => left,
-                WritingDirection::RightToLeft => right(),
-            };
-            points.push((x, cluster.index));
-        }
-        if Some(&cluster.index) == indices.last() {
-            let x = match direction {
-                WritingDirection::LeftToRight => right(),
-                WritingDirection::RightToLeft => left,
-            };
-            points.push((x, len));
-        }
-    }
-    points.sort_by(|left, right| {
-        left.0
-            .partial_cmp(&right.0)
-            .unwrap_or(cmp::Ordering::Equal)
-            .then(left.1.cmp(&right.1))
-    });
-    points.into_iter().map(|(_, offset)| offset).collect()
+    caret_stops(paint_clusters, line_clusters, indices, len, end_x)
+        .into_iter()
+        .map(|stop| stop.index)
+        .collect()
 }
 
 fn run_direction_from_clusters(
@@ -2495,6 +2516,14 @@ impl<'a> VisualRow<'a> {
         Some(first..next.map_or(self.layout.len, |at| self.layout.glyph(at).index))
     }
 
+    fn clusters_in_paint_order(self) -> CaretClusters {
+        clusters_in_paint_order(
+            self.runs().map(|(_, glyphs)| glyphs.len()).sum(),
+            self.runs()
+                .map(|(_, glyphs)| (glyph_slice_order(glyphs), glyphs)),
+        )
+    }
+
     fn unwrapped_rtl_caret_edges(self) -> Option<(usize, usize)> {
         if self.start.is_some() || self.end.is_some() {
             return None;
@@ -2641,7 +2670,55 @@ impl<'a> PlacedRow<'a> {
         }
     }
 
+    /// The carets of a row that has parts in both directions, from left to right.
+    fn mixed_caret_stops(self) -> Option<Vec<CaretStop>> {
+        let layout = self.row.layout;
+        if !layout.has_mixed_order() {
+            return None;
+        }
+        let line = line_clusters(layout);
+        let indices = logical_cluster_indices(&line);
+        let end_x = self.start_x + self.row.width();
+        let mut stops = caret_stops(
+            &self.row.clusters_in_paint_order(),
+            &line,
+            &indices,
+            layout.len,
+            end_x,
+        );
+        for stop in &mut stops {
+            stop.x = self.origin.x + (stop.x - self.start_x);
+        }
+        // The caret at a soft wrap is at the edge of the row above it.
+        if let Some(text) = self.row.mixed_text_range()
+            && stops.iter().all(|stop| stop.index != text.end)
+        {
+            let at_left = layout.starts_from_the_right();
+            stops.push(CaretStop {
+                x: if at_left { self.origin.x } else { self.end_x() },
+                index: text.end,
+                before_cluster: at_left,
+            });
+        }
+        Some(stops)
+    }
+
     fn closest_caret_index_for_x(self, x: Pixels) -> usize {
+        if x >= self.origin.x
+            && x < self.end_x()
+            && let Some(stops) = self.mixed_caret_stops()
+            && let Some(closest) = stops.iter().min_by(|a, b| {
+                // Two carets can meet where the direction changes. The one that belongs to
+                // the cluster under the pointer is closer.
+                let distance = |stop: &CaretStop| (stop.x - x).0.abs();
+                let other_side = |stop: &CaretStop| stop.before_cluster != (x >= stop.x);
+                distance(a)
+                    .total_cmp(&distance(b))
+                    .then(other_side(a).cmp(&other_side(b)))
+            })
+        {
+            return closest.index;
+        }
         let index = self.closest_index_for_x(x);
         let Some((mut preceding, right)) = self.row.unwrapped_rtl_caret_edges() else {
             return index;
@@ -3185,13 +3262,8 @@ impl WrappedLineLayout {
         indices: &[usize],
     ) -> Option<Vec<usize>> {
         let row = self.rows().nth(row_ix)?;
-        let paint = clusters_in_paint_order(
-            row.runs().map(|(_, glyphs)| glyphs.len()).sum(),
-            row.runs()
-                .map(|(_, glyphs)| (glyph_slice_order(glyphs), glyphs)),
-        );
         Some(visual_caret_stops(
-            &paint,
+            &row.clusters_in_paint_order(),
             line_clusters,
             indices,
             self.len(),
@@ -3450,6 +3522,26 @@ impl<'a> PlacedLine<'a> {
         Some(point(x, placed.origin.y))
     }
 
+    /// The caret before the cluster at `index` in a line that has parts in both directions.
+    fn mixed_caret_position(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
+        if index >= self.layout.len || !self.layout.has_mixed_order() {
+            return None;
+        }
+        let at = self.layout.glyph_for_index(index)?;
+        let index = self.layout.glyph(at).index;
+        let row = self.boundaries.partition_point(|&boundary| boundary <= at);
+        let placed = self.placed_row(row)?;
+        if affinity == WrapAffinity::Upstream
+            && row > 0
+            && placed.row.mixed_text_range()?.start == index
+        {
+            return None;
+        }
+        let stops = placed.mixed_caret_stops()?;
+        let stop = stops.iter().find(|stop| stop.index == index)?;
+        Some(point(stop.x, placed.origin.y))
+    }
+
     pub(crate) fn caret_bounds(
         self,
         index: usize,
@@ -3461,6 +3553,8 @@ impl<'a> PlacedLine<'a> {
             && row.row.unwrapped_rtl_caret_edges().is_some()
         {
             point(row.rtl_caret_x(index), row.origin.y)
+        } else if let Some(position) = self.mixed_caret_position(index, affinity) {
+            position
         } else {
             self.position_for_index(index, affinity)?
         };
@@ -7145,6 +7239,132 @@ mod tests {
         assert_eq!(runs, [vec![8, 7, 6, 5, 3, 1], vec![2]]);
     }
 
+    fn mixed_line(text: &str, painted: &[&[usize]]) -> LineLayout {
+        let mut layout = make_layout(Vec::new());
+        layout.runs.clear();
+        let mut x = 0.;
+        for run in painted {
+            let glyphs = run.iter().map(|&index| {
+                x += 10.;
+                glyph_at(x - 10., index)
+            });
+            layout.runs.push(ShapedRun {
+                font_id: FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs.collect()),
+            });
+        }
+        layout.len = text.len();
+        layout.width = px(x);
+        layout
+    }
+
+    #[test]
+    fn carets_in_mixed_lines_are_on_the_leading_side_of_their_letter() {
+        for (text, painted, carets) in [
+            (
+                "ab אבג",
+                &[&[0, 1, 2][..], &[7, 5, 3]][..],
+                &[
+                    (0, 0.),
+                    (1, 10.),
+                    (2, 20.),
+                    (3, 60.),
+                    (5, 50.),
+                    (7, 40.),
+                    (9, 30.),
+                ][..],
+            ),
+            (
+                "אבג 12",
+                &[&[7, 8], &[6, 4, 2, 0]],
+                &[
+                    (0, 60.),
+                    (2, 50.),
+                    (4, 40.),
+                    (6, 30.),
+                    (7, 0.),
+                    (8, 10.),
+                    (9, 20.),
+                ],
+            ),
+            (
+                "a אב b",
+                &[&[0, 1], &[4, 2], &[6, 7]],
+                &[
+                    (0, 0.),
+                    (1, 10.),
+                    (2, 40.),
+                    (4, 30.),
+                    (6, 40.),
+                    (7, 50.),
+                    (8, 60.),
+                ],
+            ),
+        ] {
+            let line = mixed_line(text, painted);
+            let line_height = px(16.);
+            for &(index, x) in carets {
+                let caret = line.caret_bounds_for_index(index, line_height).unwrap();
+                assert_eq!(caret.origin.x, px(x), "caret at {index} in {text:?}");
+            }
+
+            // Every step to the right moves the caret to the right, or keeps it in place
+            // where the direction changes.
+            let steps = walk_visual(carets[0].0, VisualCaretDirection::Right, |index, step| {
+                line.visual_index_from(index, step, 1)
+            });
+            let positions = steps
+                .iter()
+                .map(|&index| line.caret_bounds_for_index(index, line_height).unwrap())
+                .map(|caret| caret.origin.x)
+                .collect_vec();
+            assert!(
+                positions.is_sorted(),
+                "{steps:?} at {positions:?} in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_in_a_mixed_line_selects_the_caret_drawn_there() {
+        let line_height = px(16.);
+        let text = "ab אבג cd";
+        let line = mixed_line(text, &[&[0, 1, 2], &[7, 5, 3], &[9], &[10, 11]]);
+        for (x, index) in [
+            (4., 0),
+            (6., 1),
+            (24., 2),
+            (36., 7),
+            (44., 7),
+            (46., 5),
+            (54., 5),
+            // Two carets meet at the end of the word. The pointer selects its own side.
+            (56., 3),
+            (64., 9),
+            (66., 10),
+            (86., 12),
+        ] {
+            assert_eq!(line.closest_index_for_x(px(x)), index, "at {x}px");
+        }
+
+        // "ab " and "cd" are on their own rows, with the Hebrew word between them.
+        let wrapped = wrapped(line, text, px(40.), None);
+        assert_eq!(wrapped.source_breaks().collect_vec(), [3, 10]);
+        for (index, x) in [(3, 30.), (5, 20.), (7, 10.), (9, 30.)] {
+            let caret = wrapped
+                .caret_bounds_for_index(index, line_height, WrapAffinity::Downstream)
+                .unwrap();
+            assert_eq!(caret.origin, point(px(x), line_height), "caret at {index}");
+        }
+        for (x, index) in [(11., 7), (19., 5), (26., 3), (34., 9), (36., 10)] {
+            assert_eq!(
+                wrapped.closest_index_for_position(point(px(x), px(17.)), line_height),
+                Ok(index),
+                "at {x}px"
+            );
+        }
+    }
+
     #[test]
     fn wrapped_selection_splits_start_and_end_onto_their_rows() {
         let layout = wrap_fixture("abcd", &[0, 1, 2, 3], 20., None);
@@ -7788,6 +8008,8 @@ mod tests {
             let layout = wrapped(line, &text, px(8.) * columns, None);
             let wraps = order.len() > columns;
             let rtl = wraps && order.windows(2).all(|pair| pair[0].0 > pair[1].0);
+            let mixed = !order.windows(2).all(|pair| pair[0].0 > pair[1].0)
+                && !order.windows(2).all(|pair| pair[0].0 < pair[1].0);
             if !rtl {
                 // Each row takes the next cells of the text and keeps their paint order.
                 order.sort_by_key(|&(logical, _)| logical / columns);
@@ -7819,6 +8041,25 @@ mod tests {
                         }
                         prop_assert_eq!(placed.position_for_index(index, WrapAffinity::Downstream), Some(pos));
                         prop_assert_eq!(placed.index_for_position(pos), Ok(index));
+                        if mixed {
+                            // The pointer selects the closest of the carets drawn in the row.
+                            let row_end = row_starts.get(row + 1).copied().unwrap_or(text.len());
+                            let carets = chunk.iter()
+                                .map(|&(_, index)| (index, WrapAffinity::Downstream))
+                                .chain([(row_end, WrapAffinity::Upstream)])
+                                .map(|(index, affinity)| (index, placed.caret_bounds(index, affinity).unwrap().origin))
+                                .collect_vec();
+                            for dx in [1., 4., 5., 7.] {
+                                let x = pos.x + px(dx);
+                                let hit = placed.closest_index_for_position(point(x, pos.y + px(1.))).unwrap();
+                                let distance = |caret: Point<Pixels>| (caret.x - x).0.abs();
+                                let selected = carets.iter().find(|(index, _)| *index == hit).unwrap().1;
+                                let closest = carets.iter().map(|&(_, caret)| distance(caret)).fold(f32::MAX, f32::min);
+                                prop_assert_eq!(selected.y, pos.y);
+                                prop_assert_eq!(distance(selected), closest);
+                            }
+                            continue;
+                        }
                         let (before, after) = if unwrapped_rtl {
                             let previous = column.checked_sub(1).map_or(text.len(), |i| chunk[i].1);
                             let caret = placed.caret_bounds(index, WrapAffinity::Downstream).unwrap().origin;

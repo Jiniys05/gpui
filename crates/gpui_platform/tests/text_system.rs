@@ -1136,7 +1136,7 @@ fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
 fn closest_index_for_x_finds_the_caret_on_right_to_left_lines() -> Result<()> {
     let system = text_system_with_ibm_plex()?;
     system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW), Cow::Borrowed(NOTO_ARABIC)])?;
-    for text in ["אבג", "אבا", "abc", "aאבb"] {
+    for text in ["אבג", "אבا", "abc"] {
         let line = layout_with_script_fallbacks(
             &*system,
             text,
@@ -1148,6 +1148,49 @@ fn closest_index_for_x_finds_the_caret_on_right_to_left_lines() -> Result<()> {
                 .context("missing caret at a character boundary")?;
             let x = caret.origin.x;
             assert_eq!(line.closest_index_for_x(x), index, "{text:?} at {x:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The caret before a right-to-left letter is on its right, also beside left-to-right text. Two
+/// carets meet where the direction changes, so a click there can select either of them.
+#[test]
+fn carets_of_mixed_lines_are_on_the_leading_side_of_their_letters() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    for text in ["aאבb", "abc אבג", "אבג abc", "ab אבג cd", "אבג 12"] {
+        let line = layout_with_script_fallbacks(&*system, text, &["Noto Sans Hebrew"])?;
+        let mut edges = line
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.position.x, glyph.index))
+            .collect::<Vec<_>>();
+        edges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let caret = |index| {
+            line.caret_bounds_for_index(index, px(20.))
+                .map(|bounds| bounds.origin.x)
+                .context("missing caret at a character boundary")
+        };
+        for (index, letter) in text.char_indices() {
+            let paint_ix = edges.iter().position(|edge| edge.1 == index).unwrap();
+            let x = caret(index)?;
+            if letter.is_alphanumeric() {
+                let expected = if letter.is_ascii() {
+                    edges[paint_ix].0
+                } else {
+                    edges.get(paint_ix + 1).map_or(line.width, |edge| edge.0)
+                };
+                assert!(
+                    (x - expected).abs() < px(0.01),
+                    "{index} in {text:?}: {x:?}"
+                );
+            }
+            if x < line.width {
+                let selected = line.closest_index_for_x(x);
+                assert_eq!(caret(selected)?, x, "{text:?} at {x:?}");
+            }
         }
     }
     Ok(())
