@@ -343,6 +343,22 @@ impl WindowsWindowState {
         self.pending_dpi_change_frame.set(None);
     }
 
+    /// Windows ignores `SetWindowPos` while a window is minimized, so set the
+    /// position that the window returns to.
+    fn place_minimized(&self, frame: Bounds<DevicePixels>) -> Result<()> {
+        let rect = self.window_rect_for_frame(frame);
+        // SAFETY: MonitorFromRect reads the rect only for the duration of the call.
+        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+        let info = get_monitor_info(monitor)?.monitorInfo;
+        let style = WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as _);
+        let mut placement = self.placement()?;
+        placement.rcNormalPosition = WorkspaceOffset::new(style, &info).to_workspace(rect);
+        placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+        // SAFETY: The window is alive and `placement` outlives the call.
+        unsafe { SetWindowPlacement(self.hwnd, &placement) }
+            .context("unable to set the restored window bounds")
+    }
+
     fn place_maximized(&self, monitor: HMONITOR) -> Result<()> {
         // Windows doesn't always adjust the maximized overhang after a DPI change.
         let work = get_monitor_info(monitor)?.monitorInfo.rcWork;
@@ -701,6 +717,9 @@ impl WindowsWindowInner {
                     if this.state.is_maximized() {
                         this.state.restore.set(Some(Restore::Maximized(frame)));
                         this.state.place_maximized(display.handle).log_err();
+                    // SAFETY: This task runs on the owning thread of the live window.
+                    } else if unsafe { IsIconic(this.hwnd) }.as_bool() {
+                        this.state.place_minimized(frame.bounds).log_err();
                     } else {
                         this.state.place_frame(frame.bounds, SWP_FRAMECHANGED);
                     }
@@ -4860,6 +4879,50 @@ pub(crate) mod tests {
         )?;
         assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
         assert_eq!(maximized.1, maximized.0, "maximized");
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_fullscreen_while_minimized_restores_the_window() -> anyhow::Result<()> {
+        use super::{IsIconic, IsZoomed, SW_RESTORE, SW_SHOWMINNOACTIVE, ShowWindow};
+
+        let _desktop = private_desktop()?;
+        for maximized in [false, true] {
+            let (before, minimized, restored) = inspect_window(
+                gpui::WindowBounds::Windowed,
+                None,
+                async move |cx, hwnd, _| {
+                    let _ = visible_frame(hwnd);
+                    if maximized {
+                        update_and_wait(cx, |window| window.zoom_window()).await;
+                        // Deliver the asynchronous show.
+                        minimized_after_pending_shows(hwnd);
+                    }
+                    let state = |cx: &mut gpui::AsyncWindowContext| {
+                        // SAFETY: The test owns this live HWND.
+                        let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+                        let bounds = cx.update(|window, _| window.window_bounds()).unwrap();
+                        (zoomed, bounds, super::visible_frame_rect(hwnd).unwrap())
+                    };
+                    let before = state(cx);
+                    update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                    // SAFETY: The test owns this live HWND on its private desktop.
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+                    update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                    // SAFETY: The test owns this live HWND on its private desktop.
+                    let minimized = unsafe {
+                        let minimized = IsIconic(hwnd).as_bool();
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        minimized
+                    };
+                    cx.foreground_executor().spawn(async {}).await;
+                    (before, minimized, state(cx))
+                },
+            )?;
+            assert_eq!(before.0, maximized);
+            assert!(minimized, "leaving fullscreen showed the window");
+            assert_eq!(restored, before, "maximized: {maximized}");
+        }
         Ok(())
     }
 
